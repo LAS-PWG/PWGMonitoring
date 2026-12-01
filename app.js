@@ -18199,7 +18199,6 @@ var AdminAccountManagementDashboard = ({ userAccounts, activeUser, canAddAccount
 	const handleCreateUserSubmit = (e) => {
 		e.preventDefault();
 		if (!canAddAccount || !fullName.trim() || !email.trim() || duplicateEmail) return;
-		fullName.trim().split(/\s+/).map((part) => part[0]).join("").toUpperCase().slice(0, 2);
 		const enabledModulesSummary = APP_MODULES.map((m) => {
 			const p = permissions[m.key];
 			const flags = [
@@ -25298,7 +25297,7 @@ var ContractsTCPView = ({ projects, subProjects, contractors, contractsTCP, cont
 	const [paymentTermsNotes, setPaymentTermsNotes] = (0, import_react.useState)("");
 	const [birTaxMode, setBirTaxMode] = (0, import_react.useState)("VAT_LUMP_SUM_2PCT");
 	const [isVatInclusive, setIsVatInclusive] = (0, import_react.useState)(true);
-	const [vatRatePercent, setVatRatePercent] = (0, import_react.useState)(12);
+	const [vatRatePercent] = (0, import_react.useState)(12);
 	const [laborSplitInput, setLaborSplitInput] = (0, import_react.useState)("");
 	const [materialSplitInput, setMaterialSplitInput] = (0, import_react.useState)("");
 	const [laborEwtPercent, setLaborEwtPercent] = (0, import_react.useState)(2);
