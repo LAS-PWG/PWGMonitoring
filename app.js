@@ -11470,7 +11470,7 @@ var APP_MODULES = [
 		key: "projects",
 		label: "Projects & Sub-Projects",
 		shortLabel: "Projects",
-		description: "Create main projects (SITECODE-TYPE-ID), link sub-projects, and update statuses"
+		description: "Create projects and sub-projects with unique IDs (PRJ / SUB) and update statuses"
 	},
 	{
 		key: "contracts",
@@ -11742,8 +11742,9 @@ function buildShareableConnectionUrl(config) {
 // src/lib/sheetsApi.ts
 var REQUEST_TIMEOUT_MS = 25e3;
 /**
-* Preserved 8-worksheet schema and exact column header definitions.
-* Never alter worksheet names or column ordering so existing records remain 100% compatible.
+* Clean V3 8-worksheet schema (ID-referenced; MainProjectCode & SubProjectCode retired).
+* All reads parse by header name and all writes align to live Row 1 headers so
+* already-populated sheets remain 100% intact before and after schema migration.
 */
 var SHEET_HEADERS = {
 	[SHEET_NAMES.SITES]: [
@@ -11762,14 +11763,13 @@ var SHEET_HEADERS = {
 	],
 	[SHEET_NAMES.PROJECTS]: [
 		"ProjectID",
-		"MainProjectCode",
+		"ProjectName",
 		"SiteCode",
 		"SiteName",
 		"Developer",
 		"TypeCode",
 		"TypeName",
 		"UnitIdentifier",
-		"ProjectName",
 		"Status",
 		"CreatedAt",
 		"UpdatedAt"
@@ -11777,8 +11777,6 @@ var SHEET_HEADERS = {
 	[SHEET_NAMES.SUB_PROJECTS]: [
 		"SubProjectID",
 		"ProjectID",
-		"MainProjectCode",
-		"SubProjectCode",
 		"SubProjectName",
 		"Status",
 		"Progress",
@@ -11797,11 +11795,11 @@ var SHEET_HEADERS = {
 	],
 	[SHEET_NAMES.CONTRACTS_TCP]: [
 		"ContractID",
-		"SubProjectID",
-		"SubProjectCode",
-		"SubProjectName",
+		"TCPID",
+		"ParentContractID",
 		"ProjectID",
-		"MainProjectCode",
+		"SubProjectID",
+		"SubProjectName",
 		"TCPType",
 		"TCPAmount",
 		"ContractorCode",
@@ -11809,23 +11807,20 @@ var SHEET_HEADERS = {
 		"ContractStatus",
 		"AwardDate",
 		"Remarks",
-		"UpdatedAt",
 		"DPPercent",
 		"ProgressBillingPercent",
 		"RetentionPercent",
 		"HasWithholdingTax",
 		"WithholdingTaxPercent",
 		"PaymentTermsNotes",
-		"TCPID",
-		"ParentContractID",
-		"BIRTaxBreakdownJSON"
+		"BIRTaxBreakdownJSON",
+		"UpdatedAt"
 	],
 	[SHEET_NAMES.CONTRACT_PAYMENTS]: [
 		"PaymentID",
 		"ContractID",
+		"ProjectID",
 		"SubProjectID",
-		"SubProjectCode",
-		"MainProjectCode",
 		"ContractorCode",
 		"ContractorName",
 		"BillingType",
@@ -11859,6 +11854,90 @@ var SHEET_HEADERS = {
 		"UpdatedAt"
 	]
 };
+var RETIRED_LEGACY_HEADERS = {
+	[SHEET_NAMES.PROJECTS]: ["mainprojectcode"],
+	[SHEET_NAMES.SUB_PROJECTS]: ["mainprojectcode", "subprojectcode"],
+	[SHEET_NAMES.CONTRACTS_TCP]: ["mainprojectcode", "subprojectcode"],
+	[SHEET_NAMES.CONTRACT_PAYMENTS]: ["mainprojectcode", "subprojectcode"]
+};
+var HEADER_ALIAS_MAP = {
+	project_id: "projectid",
+	project_name: "projectname",
+	sub_project_id: "subprojectid",
+	sub_project_name: "subprojectname",
+	contract_id: "contractid",
+	tcp_id: "tcpid",
+	parent_contract_id: "parentcontractid",
+	payment_id: "paymentid",
+	bir_tax_breakdown_json: "birtaxbreakdownjson",
+	user_id: "userid"
+};
+var observedSheetHeaders = {};
+function normHeader(raw) {
+	const cleaned = String(raw || "").replace(/^\uFEFF/, "").toLowerCase().replace(/[^a-z0-9]/g, "");
+	return HEADER_ALIAS_MAP[cleaned] || cleaned;
+}
+function hasAnyPopulatedCell(row) {
+	if (!Array.isArray(row)) return false;
+	for (let i = 0; i < row.length; i++) if (String(row[i] ?? "").trim() !== "") return true;
+	return false;
+}
+function createHeaderIndexMap(headerRow, fallbackHeaders) {
+	const map = /* @__PURE__ */ new Map();
+	const source = headerRow && headerRow.some((h) => String(h || "").trim() !== "") ? headerRow : fallbackHeaders;
+	for (let i = 0; i < source.length; i++) {
+		const key = normHeader(source[i]);
+		if (key && !map.has(key)) map.set(key, i);
+	}
+	return map;
+}
+function getCellByHeader(row, headerMap, ...candidates) {
+	for (const name of candidates) {
+		const idx = headerMap.get(normHeader(name));
+		if (idx !== void 0 && idx >= 0 && idx < row.length) return String(row[idx] ?? "").trim();
+	}
+	return "";
+}
+function detectSchemaMigrationStatus(tables, apiVersion) {
+	const legacySheets = [];
+	for (const sheetName of REQUIRED_SHEET_NAMES) {
+		const rows = tables[sheetName] || [];
+		if (rows.length === 0) continue;
+		const rawHeaderRow = (rows[0] || []).map((c) => String(c || "").trim());
+		let effectiveLen = rawHeaderRow.length;
+		while (effectiveLen > 0 && rawHeaderRow[effectiveLen - 1] === "") effectiveLen--;
+		const liveHeaders = rawHeaderRow.slice(0, effectiveLen);
+		if (liveHeaders.length === 0) continue;
+		observedSheetHeaders[sheetName] = liveHeaders;
+		const blankColumnsFound = liveHeaders.filter((h) => h === "").length;
+		const liveNorm = liveHeaders.map(normHeader);
+		const liveNormSet = new Set(liveNorm.filter(Boolean));
+		const expected = SHEET_HEADERS[sheetName] || [];
+		const expectedNorm = expected.map(normHeader);
+		const retired = new Set(RETIRED_LEGACY_HEADERS[sheetName] || []);
+		const legacyColumnsFound = liveHeaders.filter((h) => h !== "" && retired.has(normHeader(h)));
+		const missingColumns = expected.filter((h) => !liveNormSet.has(normHeader(h)));
+		let orderChanged = false;
+		if (legacyColumnsFound.length === 0 && missingColumns.length === 0 && blankColumnsFound === 0) {
+			for (let i = 0; i < expectedNorm.length; i++) if (liveNorm[i] !== expectedNorm[i]) {
+				orderChanged = true;
+				break;
+			}
+		}
+		if (legacyColumnsFound.length > 0 || missingColumns.length > 0 || blankColumnsFound > 0 || orderChanged) legacySheets.push({
+			sheetName,
+			legacyColumnsFound,
+			missingColumns,
+			blankColumnsFound,
+			orderChanged
+		});
+	}
+	return {
+		needsMigration: legacySheets.length > 0,
+		legacySheets,
+		apiVersion
+	};
+}
 var REQUIRED_SHEET_NAMES = [
 	SHEET_NAMES.SITES,
 	SHEET_NAMES.PROJECT_TYPES,
@@ -12314,16 +12393,20 @@ function parseCsvToRows(csvText) {
 }
 /**
 * Validates that a CSV/table header row actually matches the expected worksheet.
-* Prevents the Google Visualization API missing-tab fallback bug where requesting
-* a nonexistent tab silently returns Sheet 1's rows with HTTP 200.
+* Accepts BOTH V3 headers and legacy V2 headers (before schema migration) while
+* still preventing the Google Visualization API missing-tab fallback bug.
 */
 function doesHeaderMatchSheet(sheetName, headerRow) {
 	const expected = SHEET_HEADERS[sheetName];
 	if (!expected || !headerRow || headerRow.length < 2) return false;
-	const norm = (s) => s.replace(/^\uFEFF/, "").trim().toLowerCase();
-	const h0 = norm(headerRow[0] || "");
-	const h1 = norm(headerRow[1] || "");
-	return h0 === norm(expected[0]) && h1 === norm(expected[1]);
+	const liveSet = new Set(headerRow.map(normHeader).filter(Boolean));
+	const pkNorm = normHeader(expected[0]);
+	const legacyPks = RETIRED_LEGACY_HEADERS[sheetName] || [];
+	if (!(liveSet.has(pkNorm) || legacyPks.some((leg) => liveSet.has(leg)))) return false;
+	const knownCols = /* @__PURE__ */ new Set([...expected.slice(1).map(normHeader), ...legacyPks]);
+	let matches = 0;
+	for (const col of knownCols) if (liveSet.has(col)) matches++;
+	return matches >= 1;
 }
 function parseNumber(val, fallback = 0) {
 	if (typeof val === "number") return Number.isFinite(val) ? val : fallback;
@@ -12401,200 +12484,248 @@ function parsePermissionsJson(val) {
 }
 function parseSitesRows(rows) {
 	if (rows.length <= 1) return [];
+	const h = createHeaderIndexMap(rows[0], SHEET_HEADERS[SHEET_NAMES.SITES]);
 	const out = [];
 	for (let i = 1; i < rows.length; i++) {
 		const r = rows[i];
-		const siteCode = (r[0] || "").trim();
+		if (!hasAnyPopulatedCell(r)) continue;
+		const siteName = getCellByHeader(r, h, "SiteName");
+		const developer = getCellByHeader(r, h, "Developer");
+		const location = getCellByHeader(r, h, "Location");
+		const siteCode = getCellByHeader(r, h, "SiteCode") || (siteName || developer || location ? `SITE-ROW-${i + 1}` : "");
 		if (!siteCode) continue;
 		out.push({
 			rowNumber: i + 1,
 			siteCode,
-			siteName: (r[1] || "").trim(),
-			developer: (r[2] || "").trim(),
-			location: (r[3] || "").trim(),
-			createdAt: (r[4] || "").trim()
+			siteName: siteName || siteCode,
+			developer,
+			location,
+			createdAt: getCellByHeader(r, h, "CreatedAt")
 		});
 	}
 	return out;
 }
 function parseProjectTypesRows(rows) {
 	if (rows.length <= 1) return [];
+	const h = createHeaderIndexMap(rows[0], SHEET_HEADERS[SHEET_NAMES.PROJECT_TYPES]);
 	const out = [];
 	for (let i = 1; i < rows.length; i++) {
 		const r = rows[i];
-		const typeCode = (r[0] || "").trim();
+		if (!hasAnyPopulatedCell(r)) continue;
+		const typeName = getCellByHeader(r, h, "TypeName");
+		const description = getCellByHeader(r, h, "Description");
+		const typeCode = getCellByHeader(r, h, "TypeCode") || (typeName || description ? `TYPE-ROW-${i + 1}` : "");
 		if (!typeCode) continue;
 		out.push({
 			rowNumber: i + 1,
 			typeCode,
-			typeName: (r[1] || "").trim(),
-			description: (r[2] || "").trim(),
-			active: parseBool(r[3], true),
-			createdAt: (r[4] || "").trim()
+			typeName: typeName || typeCode,
+			description,
+			active: parseBool(getCellByHeader(r, h, "Active"), true),
+			createdAt: getCellByHeader(r, h, "CreatedAt")
 		});
 	}
 	return out;
 }
 function parseProjectsRows(rows) {
 	if (rows.length <= 1) return [];
+	const h = createHeaderIndexMap(rows[0], SHEET_HEADERS[SHEET_NAMES.PROJECTS]);
 	const out = [];
 	for (let i = 1; i < rows.length; i++) {
 		const r = rows[i];
-		const projectId = (r[0] || "").trim();
+		if (!hasAnyPopulatedCell(r)) continue;
+		const siteCode = getCellByHeader(r, h, "SiteCode");
+		const siteName = getCellByHeader(r, h, "SiteName");
+		const developer = getCellByHeader(r, h, "Developer");
+		const typeCode = getCellByHeader(r, h, "TypeCode");
+		const typeName = getCellByHeader(r, h, "TypeName");
+		const unitIdentifier = getCellByHeader(r, h, "UnitIdentifier");
+		const rawProjectName = getCellByHeader(r, h, "ProjectName");
+		const legacyCode = getCellByHeader(r, h, "MainProjectCode");
+		const projectId = getCellByHeader(r, h, "ProjectID") || legacyCode || (Boolean(rawProjectName || siteName || siteCode || unitIdentifier || developer || typeName || typeCode || legacyCode) ? `PRJ-ROW-${i + 1}` : "");
 		if (!projectId) continue;
 		out.push({
 			rowNumber: i + 1,
 			projectId,
-			mainProjectCode: (r[1] || "").trim(),
-			siteCode: (r[2] || "").trim(),
-			siteName: (r[3] || "").trim(),
-			developer: (r[4] || "").trim(),
-			typeCode: (r[5] || "").trim(),
-			typeName: (r[6] || "").trim(),
-			unitIdentifier: (r[7] || "").trim(),
-			projectName: (r[8] || "").trim(),
-			status: parseProjectStatus(r[9]),
-			createdAt: (r[10] || "").trim(),
-			updatedAt: (r[11] || "").trim()
+			projectName: rawProjectName || (siteName && unitIdentifier ? `${siteName} — ${unitIdentifier}` : siteName || unitIdentifier || projectId),
+			siteCode,
+			siteName,
+			developer,
+			typeCode,
+			typeName,
+			unitIdentifier,
+			status: parseProjectStatus(getCellByHeader(r, h, "Status")),
+			createdAt: getCellByHeader(r, h, "CreatedAt"),
+			updatedAt: getCellByHeader(r, h, "UpdatedAt")
 		});
 	}
 	return out;
 }
 function parseSubProjectsRows(rows) {
 	if (rows.length <= 1) return [];
+	const h = createHeaderIndexMap(rows[0], SHEET_HEADERS[SHEET_NAMES.SUB_PROJECTS]);
 	const out = [];
 	for (let i = 1; i < rows.length; i++) {
 		const r = rows[i];
-		const subProjectId = (r[0] || "").trim();
+		if (!hasAnyPopulatedCell(r)) continue;
+		const rawSubId = getCellByHeader(r, h, "SubProjectID");
+		const legacySubCode = getCellByHeader(r, h, "SubProjectCode");
+		const subProjectName = getCellByHeader(r, h, "SubProjectName");
+		const projectId = getCellByHeader(r, h, "ProjectID", "MainProjectCode");
+		const remarks = getCellByHeader(r, h, "Remarks");
+		const subProjectId = rawSubId || legacySubCode || (Boolean(subProjectName || projectId || legacySubCode || remarks) ? `SUB-ROW-${i + 1}` : "");
 		if (!subProjectId) continue;
 		out.push({
 			rowNumber: i + 1,
 			subProjectId,
-			projectId: (r[1] || "").trim(),
-			mainProjectCode: (r[2] || "").trim(),
-			subProjectCode: (r[3] || "").trim(),
-			subProjectName: (r[4] || "").trim(),
-			status: parseProjectStatus(r[5]),
-			progress: Math.min(100, Math.max(0, parseNumber(r[6], 0))),
-			targetDate: (r[7] || "").trim(),
-			remarks: (r[8] || "").trim(),
-			updatedAt: (r[9] || "").trim()
+			projectId,
+			subProjectName: subProjectName || subProjectId,
+			status: parseProjectStatus(getCellByHeader(r, h, "Status")),
+			progress: Math.min(100, Math.max(0, parseNumber(getCellByHeader(r, h, "Progress"), 0))),
+			targetDate: getCellByHeader(r, h, "TargetDate"),
+			remarks,
+			updatedAt: getCellByHeader(r, h, "UpdatedAt")
 		});
 	}
 	return out;
 }
 function parseContractorsRows(rows) {
 	if (rows.length <= 1) return [];
+	const h = createHeaderIndexMap(rows[0], SHEET_HEADERS[SHEET_NAMES.CONTRACTORS]);
 	const out = [];
 	for (let i = 1; i < rows.length; i++) {
 		const r = rows[i];
-		const contractorCode = (r[0] || "").trim();
+		if (!hasAnyPopulatedCell(r)) continue;
+		const contractorName = getCellByHeader(r, h, "ContractorName");
+		const specialty = getCellByHeader(r, h, "Specialty");
+		const contractorCode = getCellByHeader(r, h, "ContractorCode") || (contractorName || specialty ? `CTR-ROW-${i + 1}` : "");
 		if (!contractorCode) continue;
 		out.push({
 			rowNumber: i + 1,
 			contractorCode,
-			contractorName: (r[1] || "").trim(),
-			specialty: (r[2] || "").trim(),
-			contactPerson: (r[3] || "").trim(),
-			contactInfo: (r[4] || "").trim(),
-			active: parseBool(r[5], true),
-			createdAt: (r[6] || "").trim()
+			contractorName: contractorName || contractorCode,
+			specialty,
+			contactPerson: getCellByHeader(r, h, "ContactPerson"),
+			contactInfo: getCellByHeader(r, h, "ContactInfo"),
+			active: parseBool(getCellByHeader(r, h, "Active"), true),
+			createdAt: getCellByHeader(r, h, "CreatedAt")
 		});
 	}
 	return out;
 }
 function parseContractsTCPRows(rows) {
 	if (rows.length <= 1) return [];
+	const h = createHeaderIndexMap(rows[0], SHEET_HEADERS[SHEET_NAMES.CONTRACTS_TCP]);
 	const out = [];
 	for (let i = 1; i < rows.length; i++) {
 		const r = rows[i];
-		const contractId = (r[0] || "").trim();
+		if (!hasAnyPopulatedCell(r)) continue;
+		const rawContractId = getCellByHeader(r, h, "ContractID");
+		const tcpId = getCellByHeader(r, h, "TCPID");
+		const projectId = getCellByHeader(r, h, "ProjectID", "MainProjectCode");
+		const subProjectId = getCellByHeader(r, h, "SubProjectID", "SubProjectCode");
+		const subProjectName = getCellByHeader(r, h, "SubProjectName");
+		const contractorName = getCellByHeader(r, h, "ContractorName");
+		const tcpAmountRaw = getCellByHeader(r, h, "TCPAmount");
+		const contractId = rawContractId || tcpId || (Boolean(tcpId || projectId || subProjectId || subProjectName || contractorName || tcpAmountRaw) ? `CON-ROW-${i + 1}` : "");
 		if (!contractId) continue;
 		out.push({
 			rowNumber: i + 1,
 			contractId,
-			subProjectId: (r[1] || "").trim(),
-			subProjectCode: (r[2] || "").trim(),
-			subProjectName: (r[3] || "").trim(),
-			projectId: (r[4] || "").trim(),
-			mainProjectCode: (r[5] || "").trim(),
-			tcpType: parseTcpType(r[6]),
-			tcpAmount: parseNumber(r[7], 0),
-			contractorCode: (r[8] || "").trim(),
-			contractorName: (r[9] || "").trim(),
-			contractStatus: parseContractStatus(r[10]),
-			awardDate: (r[11] || "").trim(),
-			remarks: (r[12] || "").trim(),
-			updatedAt: (r[13] || "").trim(),
-			dpPercent: parseNumber(r[14], 0),
-			progressBillingPercent: parseNumber(r[15], 100),
-			retentionPercent: parseNumber(r[16], 0),
-			hasWithholdingTax: parseBool(r[17], false),
-			withholdingTaxPercent: parseNumber(r[18], 0),
-			paymentTermsNotes: (r[19] || "").trim(),
-			tcpId: (r[20] || "").trim() || void 0,
-			parentContractId: (r[21] || "").trim() || void 0,
-			birTaxInfo: parseBirJson(r[22])
+			tcpId: tcpId || void 0,
+			parentContractId: getCellByHeader(r, h, "ParentContractID") || void 0,
+			projectId,
+			subProjectId,
+			subProjectName,
+			tcpType: parseTcpType(getCellByHeader(r, h, "TCPType")),
+			tcpAmount: parseNumber(tcpAmountRaw, 0),
+			contractorCode: getCellByHeader(r, h, "ContractorCode"),
+			contractorName,
+			contractStatus: parseContractStatus(getCellByHeader(r, h, "ContractStatus")),
+			awardDate: getCellByHeader(r, h, "AwardDate"),
+			remarks: getCellByHeader(r, h, "Remarks"),
+			updatedAt: getCellByHeader(r, h, "UpdatedAt"),
+			dpPercent: parseNumber(getCellByHeader(r, h, "DPPercent"), 0),
+			progressBillingPercent: parseNumber(getCellByHeader(r, h, "ProgressBillingPercent"), 100),
+			retentionPercent: parseNumber(getCellByHeader(r, h, "RetentionPercent"), 0),
+			hasWithholdingTax: parseBool(getCellByHeader(r, h, "HasWithholdingTax"), false),
+			withholdingTaxPercent: parseNumber(getCellByHeader(r, h, "WithholdingTaxPercent"), 0),
+			paymentTermsNotes: getCellByHeader(r, h, "PaymentTermsNotes"),
+			birTaxInfo: parseBirJson(getCellByHeader(r, h, "BIRTaxBreakdownJSON"))
 		});
 	}
 	return out;
 }
 function parseContractPaymentsRows(rows) {
 	if (rows.length <= 1) return [];
+	const h = createHeaderIndexMap(rows[0], SHEET_HEADERS[SHEET_NAMES.CONTRACT_PAYMENTS]);
 	const out = [];
 	for (let i = 1; i < rows.length; i++) {
 		const r = rows[i];
-		const paymentId = (r[0] || "").trim();
+		if (!hasAnyPopulatedCell(r)) continue;
+		const rawPaymentId = getCellByHeader(r, h, "PaymentID");
+		const contractId = getCellByHeader(r, h, "ContractID");
+		const projectId = getCellByHeader(r, h, "ProjectID", "MainProjectCode");
+		const subProjectId = getCellByHeader(r, h, "SubProjectID", "SubProjectCode");
+		const contractorName = getCellByHeader(r, h, "ContractorName");
+		const rfpNumber = getCellByHeader(r, h, "RFPNumber");
+		const rfpAmountRaw = getCellByHeader(r, h, "RFPAmount");
+		const cvNumber = getCellByHeader(r, h, "CVNumber");
+		const chequeAmountRaw = getCellByHeader(r, h, "ChequeAmount");
+		const paymentId = rawPaymentId || (Boolean(contractId || projectId || subProjectId || contractorName || rfpNumber || rfpAmountRaw || cvNumber || chequeAmountRaw) ? `PAY-ROW-${i + 1}` : "");
 		if (!paymentId) continue;
 		out.push({
 			rowNumber: i + 1,
 			paymentId,
-			contractId: (r[1] || "").trim(),
-			subProjectId: (r[2] || "").trim(),
-			subProjectCode: (r[3] || "").trim(),
-			mainProjectCode: (r[4] || "").trim(),
-			contractorCode: (r[5] || "").trim(),
-			contractorName: (r[6] || "").trim(),
-			billingType: parseBillingType(r[7]),
-			paymentStatus: parsePaymentStatus(r[8]),
-			rfpNumber: (r[9] || "").trim(),
-			rfpDate: (r[10] || "").trim(),
-			rfpAmount: parseNumber(r[11], 0),
-			rfpPayee: (r[12] || "").trim(),
-			retentionDeducted: parseNumber(r[13], 0),
-			rfpRemarks: (r[14] || "").trim(),
-			cvNumber: (r[15] || "").trim(),
-			cvDate: (r[16] || "").trim(),
-			chequeAmount: parseNumber(r[17], 0),
-			withheldAmount: parseNumber(r[18], 0),
-			receiptType: (r[19] || "").trim(),
-			receiptNumber: (r[20] || "").trim(),
-			receiptDate: (r[21] || "").trim(),
-			updatedAt: (r[22] || "").trim()
+			contractId,
+			projectId,
+			subProjectId,
+			contractorCode: getCellByHeader(r, h, "ContractorCode"),
+			contractorName,
+			billingType: parseBillingType(getCellByHeader(r, h, "BillingType")),
+			paymentStatus: parsePaymentStatus(getCellByHeader(r, h, "PaymentStatus")),
+			rfpNumber,
+			rfpDate: getCellByHeader(r, h, "RFPDate"),
+			rfpAmount: parseNumber(rfpAmountRaw, 0),
+			rfpPayee: getCellByHeader(r, h, "RFPPayee"),
+			retentionDeducted: parseNumber(getCellByHeader(r, h, "RetentionDeducted"), 0),
+			rfpRemarks: getCellByHeader(r, h, "RFPRemarks"),
+			cvNumber,
+			cvDate: getCellByHeader(r, h, "CVDate"),
+			chequeAmount: parseNumber(chequeAmountRaw, 0),
+			withheldAmount: parseNumber(getCellByHeader(r, h, "WithheldAmount"), 0),
+			receiptType: getCellByHeader(r, h, "ReceiptType"),
+			receiptNumber: getCellByHeader(r, h, "ReceiptNumber"),
+			receiptDate: getCellByHeader(r, h, "ReceiptDate"),
+			updatedAt: getCellByHeader(r, h, "UpdatedAt")
 		});
 	}
 	return out;
 }
 function parseUserAccountsRows(rows) {
 	if (rows.length <= 1) return [];
+	const h = createHeaderIndexMap(rows[0], SHEET_HEADERS[SHEET_NAMES.USER_ACCOUNTS]);
 	const out = [];
 	for (let i = 1; i < rows.length; i++) {
 		const r = rows[i];
-		const userId = (r[0] || "").trim();
+		if (!hasAnyPopulatedCell(r)) continue;
+		const fullName = getCellByHeader(r, h, "FullName");
+		const email = getCellByHeader(r, h, "Email");
+		const userId = getCellByHeader(r, h, "UserID") || (fullName || email ? `USR-ROW-${i + 1}` : "");
 		if (!userId) continue;
 		out.push({
 			rowNumber: i + 1,
 			userId,
-			fullName: (r[1] || "").trim(),
-			email: (r[2] || "").trim(),
-			roleTitle: (r[3] || "").trim(),
-			department: (r[4] || "").trim(),
-			phone: (r[5] || "").trim(),
-			status: parseUserStatus(r[6]),
-			bioNotes: (r[7] || "").trim(),
-			permissions: parsePermissionsJson(r[8]),
-			createdAt: (r[9] || "").trim(),
-			updatedAt: (r[10] || "").trim()
+			fullName: fullName || userId,
+			email,
+			roleTitle: getCellByHeader(r, h, "RoleTitle"),
+			department: getCellByHeader(r, h, "Department"),
+			phone: getCellByHeader(r, h, "Phone"),
+			status: parseUserStatus(getCellByHeader(r, h, "Status")),
+			bioNotes: getCellByHeader(r, h, "BioNotes"),
+			permissions: parsePermissionsJson(getCellByHeader(r, h, "PermissionsJSON")),
+			createdAt: getCellByHeader(r, h, "CreatedAt"),
+			updatedAt: getCellByHeader(r, h, "UpdatedAt")
 		});
 	}
 	return out;
@@ -12714,6 +12845,88 @@ function validateInspectPayload(data, expectedSpreadsheetId) {
 }
 function buildInspectionFromTables(data) {
 	const tables = data.tables || {};
+	const schemaMigration = detectSchemaMigrationStatus(tables, data.apiVersion);
+	const sites = parseSitesRows(tables[SHEET_NAMES.SITES] || []);
+	const projectTypes = parseProjectTypesRows(tables[SHEET_NAMES.PROJECT_TYPES] || []);
+	const projects = parseProjectsRows(tables[SHEET_NAMES.PROJECTS] || []);
+	const rawSubProjects = parseSubProjectsRows(tables[SHEET_NAMES.SUB_PROJECTS] || []);
+	const contractors = parseContractorsRows(tables[SHEET_NAMES.CONTRACTORS] || []);
+	const rawContractsTCP = parseContractsTCPRows(tables[SHEET_NAMES.CONTRACTS_TCP] || []);
+	const rawPayments = parseContractPaymentsRows(tables[SHEET_NAMES.CONTRACT_PAYMENTS] || []);
+	const userAccounts = parseUserAccountsRows(tables[SHEET_NAMES.USER_ACCOUNTS] || []);
+	const mainProjectCodeToId = /* @__PURE__ */ new Map();
+	const projectRows = tables[SHEET_NAMES.PROJECTS] || [];
+	if (projectRows.length > 1) {
+		const ph = createHeaderIndexMap(projectRows[0], SHEET_HEADERS[SHEET_NAMES.PROJECTS]);
+		const projectByRow = /* @__PURE__ */ new Map();
+		for (const p of projects) projectByRow.set(p.rowNumber, p);
+		for (let i = 1; i < projectRows.length; i++) {
+			const parsed = projectByRow.get(i + 1);
+			if (!parsed) continue;
+			const legacyCode = getCellByHeader(projectRows[i], ph, "MainProjectCode").toUpperCase();
+			if (legacyCode) mainProjectCodeToId.set(legacyCode, parsed.projectId);
+		}
+	}
+	const subProjectCodeToId = /* @__PURE__ */ new Map();
+	const subProjectNameToId = /* @__PURE__ */ new Map();
+	const subProjToProjId = /* @__PURE__ */ new Map();
+	const subRows = tables[SHEET_NAMES.SUB_PROJECTS] || [];
+	const subHeaderMap = subRows.length > 1 ? createHeaderIndexMap(subRows[0], SHEET_HEADERS[SHEET_NAMES.SUB_PROJECTS]) : null;
+	const subProjects = rawSubProjects.map((sp) => {
+		let resolvedProjId = sp.projectId;
+		if (resolvedProjId) {
+			const mapped = mainProjectCodeToId.get(resolvedProjId.toUpperCase());
+			if (mapped) resolvedProjId = mapped;
+		}
+		if (!resolvedProjId && subHeaderMap && subRows[sp.rowNumber - 1]) {
+			const legacyMain = getCellByHeader(subRows[sp.rowNumber - 1], subHeaderMap, "MainProjectCode").toUpperCase();
+			if (legacyMain && mainProjectCodeToId.has(legacyMain)) resolvedProjId = mainProjectCodeToId.get(legacyMain) || "";
+		}
+		if (subHeaderMap && subRows[sp.rowNumber - 1]) {
+			const legacySub = getCellByHeader(subRows[sp.rowNumber - 1], subHeaderMap, "SubProjectCode").toUpperCase();
+			if (legacySub) subProjectCodeToId.set(legacySub, sp.subProjectId);
+		}
+		if (sp.subProjectName) subProjectNameToId.set(sp.subProjectName.trim().toLowerCase(), sp.subProjectId);
+		if (sp.subProjectId && resolvedProjId) subProjToProjId.set(sp.subProjectId, resolvedProjId);
+		return resolvedProjId !== sp.projectId ? {
+			...sp,
+			projectId: resolvedProjId
+		} : sp;
+	});
+	const contractToProjId = /* @__PURE__ */ new Map();
+	const contractToSubId = /* @__PURE__ */ new Map();
+	const contractsTCP = rawContractsTCP.map((c) => {
+		let resolvedSubId = c.subProjectId;
+		if (resolvedSubId && subProjectCodeToId.has(resolvedSubId.toUpperCase())) resolvedSubId = subProjectCodeToId.get(resolvedSubId.toUpperCase()) || "";
+		if (!resolvedSubId && c.subProjectName) resolvedSubId = subProjectNameToId.get(c.subProjectName.trim().toLowerCase()) || "";
+		let resolvedProjId = c.projectId;
+		if (resolvedProjId && mainProjectCodeToId.has(resolvedProjId.toUpperCase())) resolvedProjId = mainProjectCodeToId.get(resolvedProjId.toUpperCase()) || "";
+		if (!resolvedProjId && resolvedSubId) resolvedProjId = subProjToProjId.get(resolvedSubId) || "";
+		if (c.contractId) {
+			if (resolvedProjId) contractToProjId.set(c.contractId, resolvedProjId);
+			if (resolvedSubId) contractToSubId.set(c.contractId, resolvedSubId);
+		}
+		if (resolvedProjId !== c.projectId || resolvedSubId !== c.subProjectId) return {
+			...c,
+			projectId: resolvedProjId,
+			subProjectId: resolvedSubId
+		};
+		return c;
+	});
+	const contractPayments = rawPayments.map((p) => {
+		let resolvedSubId = p.subProjectId;
+		if (resolvedSubId && subProjectCodeToId.has(resolvedSubId.toUpperCase())) resolvedSubId = subProjectCodeToId.get(resolvedSubId.toUpperCase()) || "";
+		if (!resolvedSubId) resolvedSubId = contractToSubId.get(p.contractId) || "";
+		let resolvedProjId = p.projectId;
+		if (resolvedProjId && mainProjectCodeToId.has(resolvedProjId.toUpperCase())) resolvedProjId = mainProjectCodeToId.get(resolvedProjId.toUpperCase()) || "";
+		if (!resolvedProjId) resolvedProjId = contractToProjId.get(p.contractId) || subProjToProjId.get(resolvedSubId) || "";
+		if (resolvedSubId !== p.subProjectId || resolvedProjId !== p.projectId) return {
+			...p,
+			projectId: resolvedProjId,
+			subProjectId: resolvedSubId
+		};
+		return p;
+	});
 	return {
 		spreadsheetId: data.spreadsheetId,
 		title: data.title || "SiteTrack Pro Google Sheet",
@@ -12721,15 +12934,17 @@ function buildInspectionFromTables(data) {
 		existingSheets: data.existingSheets || [],
 		missingSheets: data.missingSheets || [],
 		isSchemaReady: (data.missingSheets || []).length === 0,
+		schemaMigration,
+		apiVersion: data.apiVersion,
 		lastSyncedAt: data.lastSyncedAt || data.serverTimestamp || (/* @__PURE__ */ new Date()).toISOString(),
-		sites: parseSitesRows(tables[SHEET_NAMES.SITES] || []),
-		projectTypes: parseProjectTypesRows(tables[SHEET_NAMES.PROJECT_TYPES] || []),
-		projects: parseProjectsRows(tables[SHEET_NAMES.PROJECTS] || []),
-		subProjects: parseSubProjectsRows(tables[SHEET_NAMES.SUB_PROJECTS] || []),
-		contractors: parseContractorsRows(tables[SHEET_NAMES.CONTRACTORS] || []),
-		contractsTCP: parseContractsTCPRows(tables[SHEET_NAMES.CONTRACTS_TCP] || []),
-		contractPayments: parseContractPaymentsRows(tables[SHEET_NAMES.CONTRACT_PAYMENTS] || []),
-		userAccounts: parseUserAccountsRows(tables[SHEET_NAMES.USER_ACCOUNTS] || [])
+		sites,
+		projectTypes,
+		projects,
+		subProjects,
+		contractors,
+		contractsTCP,
+		contractPayments,
+		userAccounts
 	};
 }
 async function withExponentialBackoff(operation, maxAttempts = 3, baseDelayMs = 600) {
@@ -12844,6 +13059,20 @@ async function initializeSchemaViaAppsScript(appsScriptUrl, spreadsheetId, seedS
 	if (!envelope.data) return inspectAndLoadViaAppsScript(appsScriptUrl, spreadsheetId);
 	return buildInspectionFromTables(validateInspectPayload(envelope.data, spreadsheetId));
 }
+async function migrateSchemaViaAppsScript(appsScriptUrl, spreadsheetId) {
+	const envelope = await postToAppsScript(appsScriptUrl, {
+		action: "migrateSchema",
+		spreadsheetId
+	});
+	if (!envelope.data) return {
+		inspection: await inspectAndLoadViaAppsScript(appsScriptUrl, spreadsheetId),
+		migrationSummary: []
+	};
+	return {
+		inspection: buildInspectionFromTables(validateInspectPayload(envelope.data, spreadsheetId)),
+		migrationSummary: Array.isArray(envelope.data.migrationSummary) ? envelope.data.migrationSummary : []
+	};
+}
 async function inspectAndLoadSpreadsheetPublicGviz(spreadsheetId) {
 	return withExponentialBackoff(async () => {
 		const cleanId = spreadsheetId.trim();
@@ -12898,155 +13127,166 @@ async function inspectAndLoadSpreadsheetPublicGviz(spreadsheetId) {
 		});
 	}, 2, 600);
 }
-function serializeSiteRow(site) {
-	return [
-		site.siteCode.trim().toUpperCase(),
-		site.siteName.trim(),
-		site.developer.trim(),
-		site.location.trim(),
-		site.createdAt || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)
-	];
+function buildPositionalValuesForSheet(sheetName, record) {
+	const targetHeaders = observedSheetHeaders[sheetName] && observedSheetHeaders[sheetName].length > 0 ? observedSheetHeaders[sheetName] : SHEET_HEADERS[sheetName] || [];
+	const normRecord = /* @__PURE__ */ new Map();
+	for (const [k, v] of Object.entries(record)) normRecord.set(normHeader(k), v);
+	return targetHeaders.map((colName) => {
+		const nk = normHeader(colName);
+		if (normRecord.has(nk)) return normRecord.get(nk) ?? "";
+		if (nk === "mainprojectcode") return normRecord.get("projectid") ?? "";
+		if (nk === "subprojectcode") return normRecord.get("subprojectid") ?? "";
+		return "";
+	});
 }
-function serializeProjectTypeRow(pt) {
-	return [
-		pt.typeCode.trim().toUpperCase(),
-		pt.typeName.trim(),
-		pt.description.trim(),
-		Boolean(pt.active),
-		pt.createdAt || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)
-	];
+function buildSiteRecord(site) {
+	return {
+		SiteCode: site.siteCode.trim().toUpperCase(),
+		SiteName: site.siteName.trim(),
+		Developer: site.developer.trim(),
+		Location: site.location.trim(),
+		CreatedAt: site.createdAt || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)
+	};
 }
-function serializeMainProjectRow(project) {
+function buildProjectTypeRecord(pt) {
+	return {
+		TypeCode: pt.typeCode.trim().toUpperCase(),
+		TypeName: pt.typeName.trim(),
+		Description: pt.description.trim(),
+		Active: Boolean(pt.active),
+		CreatedAt: pt.createdAt || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)
+	};
+}
+function buildMainProjectRecord(project) {
 	const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-	return [
-		project.projectId.trim(),
-		project.mainProjectCode.trim(),
-		project.siteCode.trim().toUpperCase(),
-		project.siteName.trim(),
-		project.developer.trim(),
-		project.typeCode.trim().toUpperCase(),
-		project.typeName.trim(),
-		project.unitIdentifier.trim(),
-		project.projectName.trim(),
-		project.status,
-		project.createdAt || today,
-		project.updatedAt || today
-	];
+	return {
+		ProjectID: project.projectId.trim(),
+		ProjectName: project.projectName.trim(),
+		SiteCode: project.siteCode.trim().toUpperCase(),
+		SiteName: project.siteName.trim(),
+		Developer: project.developer.trim(),
+		TypeCode: project.typeCode.trim().toUpperCase(),
+		TypeName: project.typeName.trim(),
+		UnitIdentifier: project.unitIdentifier.trim(),
+		Status: project.status,
+		CreatedAt: project.createdAt || today,
+		UpdatedAt: project.updatedAt || today
+	};
 }
-function serializeSubProjectRow(sp) {
+function buildSubProjectRecord(sp) {
 	const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-	return [
-		sp.subProjectId.trim(),
-		sp.projectId.trim(),
-		sp.mainProjectCode.trim(),
-		sp.subProjectCode.trim(),
-		sp.subProjectName.trim(),
-		sp.status,
-		Math.min(100, Math.max(0, Number(sp.progress) || 0)),
-		sp.targetDate || "",
-		sp.remarks.trim(),
-		sp.updatedAt || today
-	];
+	return {
+		SubProjectID: sp.subProjectId.trim(),
+		ProjectID: sp.projectId.trim(),
+		SubProjectName: sp.subProjectName.trim(),
+		Status: sp.status,
+		Progress: Math.min(100, Math.max(0, Number(sp.progress) || 0)),
+		TargetDate: sp.targetDate || "",
+		Remarks: sp.remarks.trim(),
+		UpdatedAt: sp.updatedAt || today
+	};
 }
-function serializeContractorRow(contractor) {
-	return [
-		contractor.contractorCode.trim().toUpperCase(),
-		contractor.contractorName.trim(),
-		contractor.specialty.trim(),
-		contractor.contactPerson.trim(),
-		contractor.contactInfo.trim(),
-		Boolean(contractor.active),
-		contractor.createdAt || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)
-	];
+function buildContractorRecord(contractor) {
+	return {
+		ContractorCode: contractor.contractorCode.trim().toUpperCase(),
+		ContractorName: contractor.contractorName.trim(),
+		Specialty: contractor.specialty.trim(),
+		ContactPerson: contractor.contactPerson.trim(),
+		ContactInfo: contractor.contactInfo.trim(),
+		Active: Boolean(contractor.active),
+		CreatedAt: contractor.createdAt || (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)
+	};
 }
-function serializeContractTCPRow(contract) {
+function buildContractTCPRecord(contract) {
 	const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-	return [
-		contract.contractId.trim(),
-		contract.subProjectId.trim(),
-		contract.subProjectCode.trim(),
-		contract.subProjectName.trim(),
-		contract.projectId.trim(),
-		contract.mainProjectCode.trim(),
-		contract.tcpType,
-		Number(contract.tcpAmount) || 0,
-		contract.contractorCode.trim().toUpperCase(),
-		contract.contractorName.trim(),
-		contract.contractStatus,
-		contract.awardDate || today,
-		contract.remarks.trim(),
-		contract.updatedAt || today,
-		Number(contract.dpPercent) || 0,
-		Number(contract.progressBillingPercent) || 0,
-		Number(contract.retentionPercent) || 0,
-		Boolean(contract.hasWithholdingTax),
-		Number(contract.withholdingTaxPercent) || 0,
-		contract.paymentTermsNotes.trim(),
-		(contract.tcpId || "").trim(),
-		(contract.parentContractId || "").trim(),
-		contract.birTaxInfo ? JSON.stringify(contract.birTaxInfo) : ""
-	];
+	return {
+		ContractID: contract.contractId.trim(),
+		TCPID: (contract.tcpId || "").trim(),
+		ParentContractID: (contract.parentContractId || "").trim(),
+		ProjectID: contract.projectId.trim(),
+		SubProjectID: contract.subProjectId.trim(),
+		SubProjectName: contract.subProjectName.trim(),
+		TCPType: contract.tcpType,
+		TCPAmount: Number(contract.tcpAmount) || 0,
+		ContractorCode: contract.contractorCode.trim().toUpperCase(),
+		ContractorName: contract.contractorName.trim(),
+		ContractStatus: contract.contractStatus,
+		AwardDate: contract.awardDate || today,
+		Remarks: contract.remarks.trim(),
+		DPPercent: Number(contract.dpPercent) || 0,
+		ProgressBillingPercent: Number(contract.progressBillingPercent) || 0,
+		RetentionPercent: Number(contract.retentionPercent) || 0,
+		HasWithholdingTax: Boolean(contract.hasWithholdingTax),
+		WithholdingTaxPercent: Number(contract.withholdingTaxPercent) || 0,
+		PaymentTermsNotes: contract.paymentTermsNotes.trim(),
+		BIRTaxBreakdownJSON: contract.birTaxInfo ? JSON.stringify(contract.birTaxInfo) : "",
+		UpdatedAt: contract.updatedAt || today
+	};
 }
-function serializeContractPaymentRow(payment) {
+function buildContractPaymentRecord(payment) {
 	const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-	return [
-		payment.paymentId.trim(),
-		payment.contractId.trim(),
-		payment.subProjectId.trim(),
-		payment.subProjectCode.trim(),
-		payment.mainProjectCode.trim(),
-		payment.contractorCode.trim().toUpperCase(),
-		payment.contractorName.trim(),
-		payment.billingType,
-		payment.paymentStatus,
-		payment.rfpNumber.trim(),
-		payment.rfpDate || today,
-		Number(payment.rfpAmount) || 0,
-		payment.rfpPayee.trim(),
-		Number(payment.retentionDeducted) || 0,
-		payment.rfpRemarks.trim(),
-		payment.cvNumber.trim(),
-		payment.cvDate || "",
-		Number(payment.chequeAmount) || 0,
-		Number(payment.withheldAmount) || 0,
-		payment.receiptType.trim(),
-		payment.receiptNumber.trim(),
-		payment.receiptDate || "",
-		payment.updatedAt || today
-	];
+	return {
+		PaymentID: payment.paymentId.trim(),
+		ContractID: payment.contractId.trim(),
+		ProjectID: payment.projectId.trim(),
+		SubProjectID: payment.subProjectId.trim(),
+		ContractorCode: payment.contractorCode.trim().toUpperCase(),
+		ContractorName: payment.contractorName.trim(),
+		BillingType: payment.billingType,
+		PaymentStatus: payment.paymentStatus,
+		RFPNumber: payment.rfpNumber.trim(),
+		RFPDate: payment.rfpDate || today,
+		RFPAmount: Number(payment.rfpAmount) || 0,
+		RFPPayee: payment.rfpPayee.trim(),
+		RetentionDeducted: Number(payment.retentionDeducted) || 0,
+		RFPRemarks: payment.rfpRemarks.trim(),
+		CVNumber: payment.cvNumber.trim(),
+		CVDate: payment.cvDate || "",
+		ChequeAmount: Number(payment.chequeAmount) || 0,
+		WithheldAmount: Number(payment.withheldAmount) || 0,
+		ReceiptType: payment.receiptType.trim(),
+		ReceiptNumber: payment.receiptNumber.trim(),
+		ReceiptDate: payment.receiptDate || "",
+		UpdatedAt: payment.updatedAt || today
+	};
 }
-function serializeUserAccountRow(account) {
+function buildUserAccountRecord(account) {
 	const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
-	return [
-		account.userId.trim().toUpperCase(),
-		account.fullName.trim(),
-		account.email.trim(),
-		account.roleTitle.trim(),
-		account.department.trim(),
-		account.phone.trim(),
-		account.status,
-		account.bioNotes.trim(),
-		JSON.stringify(account.permissions),
-		account.createdAt || today,
-		account.updatedAt || today
-	];
+	return {
+		UserID: account.userId.trim().toUpperCase(),
+		FullName: account.fullName.trim(),
+		Email: account.email.trim(),
+		RoleTitle: account.roleTitle.trim(),
+		Department: account.department.trim(),
+		Phone: account.phone.trim(),
+		Status: account.status,
+		BioNotes: account.bioNotes.trim(),
+		PermissionsJSON: JSON.stringify(account.permissions),
+		CreatedAt: account.createdAt || today,
+		UpdatedAt: account.updatedAt || today
+	};
 }
 async function appendSiteRow(target, site) {
+	const record = buildSiteRecord(site);
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "appendRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.SITES,
-		values: serializeSiteRow(site)
+		recordId: site.siteCode.trim().toUpperCase(),
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.SITES, record)
 	});
 }
 async function updateSiteRow(target, rowNumber, site) {
+	const record = buildSiteRecord(site);
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "updateRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.SITES,
 		recordId: site.siteCode.trim().toUpperCase(),
 		rowNumber,
-		values: serializeSiteRow(site)
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.SITES, record)
 	});
 }
 async function deleteSiteRow(target, siteCode, rowNumber) {
@@ -13059,21 +13299,26 @@ async function deleteSiteRow(target, siteCode, rowNumber) {
 	});
 }
 async function appendProjectTypeRow(target, pt) {
+	const record = buildProjectTypeRecord(pt);
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "appendRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.PROJECT_TYPES,
-		values: serializeProjectTypeRow(pt)
+		recordId: pt.typeCode.trim().toUpperCase(),
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.PROJECT_TYPES, record)
 	});
 }
 async function updateProjectTypeRow(target, rowNumber, pt) {
+	const record = buildProjectTypeRecord(pt);
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "updateRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.PROJECT_TYPES,
 		recordId: pt.typeCode.trim().toUpperCase(),
 		rowNumber,
-		values: serializeProjectTypeRow(pt)
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.PROJECT_TYPES, record)
 	});
 }
 async function deleteProjectTypeRow(target, typeCode, rowNumber) {
@@ -13086,40 +13331,49 @@ async function deleteProjectTypeRow(target, typeCode, rowNumber) {
 	});
 }
 async function appendProjectWithSubProjects(target, project, subProjects) {
+	const projRecord = buildMainProjectRecord(project);
+	const spRecords = subProjects.map((sp) => buildSubProjectRecord(sp));
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "appendRows",
 		spreadsheetId: target.spreadsheetId,
 		operations: [{
 			sheetName: SHEET_NAMES.PROJECTS,
-			rows: [serializeMainProjectRow(project)]
+			records: [projRecord],
+			rows: [buildPositionalValuesForSheet(SHEET_NAMES.PROJECTS, projRecord)]
 		}, {
 			sheetName: SHEET_NAMES.SUB_PROJECTS,
-			rows: subProjects.map((sp) => serializeSubProjectRow(sp))
+			records: spRecords,
+			rows: spRecords.map((rec) => buildPositionalValuesForSheet(SHEET_NAMES.SUB_PROJECTS, rec))
 		}]
 	});
 }
 async function appendSubProjectRow(target, sp) {
+	const record = buildSubProjectRecord(sp);
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "appendRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.SUB_PROJECTS,
-		values: serializeSubProjectRow(sp)
+		recordId: sp.subProjectId.trim(),
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.SUB_PROJECTS, record)
 	});
 }
 async function updateMainProjectRow(target, project, newStatus, newProjectName) {
 	const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+	const record = buildMainProjectRecord({
+		...project,
+		projectName: newProjectName !== void 0 ? newProjectName : project.projectName,
+		status: newStatus,
+		updatedAt: today
+	});
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "updateRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.PROJECTS,
 		recordId: project.projectId,
 		rowNumber: project.rowNumber,
-		values: serializeMainProjectRow({
-			...project,
-			projectName: newProjectName !== void 0 ? newProjectName : project.projectName,
-			status: newStatus,
-			updatedAt: today
-		})
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.PROJECTS, record)
 	});
 }
 async function deleteMainProjectRow(target, projectId, rowNumber) {
@@ -13133,16 +13387,18 @@ async function deleteMainProjectRow(target, projectId, rowNumber) {
 }
 async function updateSubProjectRow(target, sp) {
 	const today = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
+	const record = buildSubProjectRecord({
+		...sp,
+		updatedAt: today
+	});
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "updateRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.SUB_PROJECTS,
 		recordId: sp.subProjectId,
 		rowNumber: sp.rowNumber,
-		values: serializeSubProjectRow({
-			...sp,
-			updatedAt: today
-		})
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.SUB_PROJECTS, record)
 	});
 }
 async function deleteSubProjectRow(target, subProjectId, rowNumber) {
@@ -13155,21 +13411,26 @@ async function deleteSubProjectRow(target, subProjectId, rowNumber) {
 	});
 }
 async function appendContractorRow(target, contractor) {
+	const record = buildContractorRecord(contractor);
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "appendRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.CONTRACTORS,
-		values: serializeContractorRow(contractor)
+		recordId: contractor.contractorCode.trim().toUpperCase(),
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.CONTRACTORS, record)
 	});
 }
 async function updateContractorRow(target, rowNumber, contractor) {
+	const record = buildContractorRecord(contractor);
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "updateRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.CONTRACTORS,
 		recordId: contractor.contractorCode.trim().toUpperCase(),
 		rowNumber,
-		values: serializeContractorRow(contractor)
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.CONTRACTORS, record)
 	});
 }
 async function deleteContractorRow(target, contractorCode, rowNumber) {
@@ -13182,21 +13443,26 @@ async function deleteContractorRow(target, contractorCode, rowNumber) {
 	});
 }
 async function appendContractTCPRow(target, contract) {
+	const record = buildContractTCPRecord(contract);
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "appendRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.CONTRACTS_TCP,
-		values: serializeContractTCPRow(contract)
+		recordId: contract.contractId.trim(),
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.CONTRACTS_TCP, record)
 	});
 }
 async function updateContractTCPRow(target, rowNumber, contract) {
+	const record = buildContractTCPRecord(contract);
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "updateRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.CONTRACTS_TCP,
 		recordId: contract.contractId.trim(),
 		rowNumber,
-		values: serializeContractTCPRow(contract)
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.CONTRACTS_TCP, record)
 	});
 }
 async function deleteContractTCPRow(target, contractId, rowNumber) {
@@ -13209,21 +13475,26 @@ async function deleteContractTCPRow(target, contractId, rowNumber) {
 	});
 }
 async function appendContractPaymentRow(target, payment) {
+	const record = buildContractPaymentRecord(payment);
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "appendRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.CONTRACT_PAYMENTS,
-		values: serializeContractPaymentRow(payment)
+		recordId: payment.paymentId.trim(),
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.CONTRACT_PAYMENTS, record)
 	});
 }
 async function updateContractPaymentRow(target, rowNumber, payment) {
+	const record = buildContractPaymentRecord(payment);
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "updateRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.CONTRACT_PAYMENTS,
 		recordId: payment.paymentId.trim(),
 		rowNumber,
-		values: serializeContractPaymentRow(payment)
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.CONTRACT_PAYMENTS, record)
 	});
 }
 async function deleteContractPaymentRow(target, paymentId, rowNumber) {
@@ -13236,21 +13507,26 @@ async function deleteContractPaymentRow(target, paymentId, rowNumber) {
 	});
 }
 async function appendUserAccountRow(target, account) {
+	const record = buildUserAccountRecord(account);
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "appendRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.USER_ACCOUNTS,
-		values: serializeUserAccountRow(account)
+		recordId: account.userId.trim().toUpperCase(),
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.USER_ACCOUNTS, record)
 	});
 }
 async function updateUserAccountRow(target, rowNumber, account) {
+	const record = buildUserAccountRecord(account);
 	await postToAppsScript(target.appsScriptUrl, {
 		action: "updateRow",
 		spreadsheetId: target.spreadsheetId,
 		sheetName: SHEET_NAMES.USER_ACCOUNTS,
 		recordId: account.userId.trim().toUpperCase(),
 		rowNumber,
-		values: serializeUserAccountRow(account)
+		record,
+		values: buildPositionalValuesForSheet(SHEET_NAMES.USER_ACCOUNTS, record)
 	});
 }
 async function deleteUserAccountRow(target, userId, rowNumber) {
@@ -13261,6 +13537,149 @@ async function deleteUserAccountRow(target, userId, rowNumber) {
 		recordId: userId.trim().toUpperCase(),
 		rowNumber
 	});
+}
+async function runSheetReadWriteDiagnostic(target, includeWriteTest) {
+	const executedAt = (/* @__PURE__ */ new Date()).toISOString();
+	const readStart = performance.now();
+	const health = await pingAppsScriptBridge(target.appsScriptUrl, target.spreadsheetId);
+	const url = new URL(target.appsScriptUrl);
+	url.searchParams.set("action", "inspectAndLoad");
+	url.searchParams.set("spreadsheetId", target.spreadsheetId);
+	url.searchParams.set("_ts", String(Date.now()));
+	const verified = validateInspectPayload((await parseAppsScriptResponse(await fetchWithTimeout(url.toString(), {
+		method: "GET",
+		redirect: "follow"
+	}))).data, target.spreadsheetId);
+	const inspection = buildInspectionFromTables(verified);
+	const readLatencyMs = Math.round(performance.now() - readStart);
+	const parsedCountMap = {
+		[SHEET_NAMES.SITES]: inspection.sites.length,
+		[SHEET_NAMES.PROJECT_TYPES]: inspection.projectTypes.length,
+		[SHEET_NAMES.PROJECTS]: inspection.projects.length,
+		[SHEET_NAMES.SUB_PROJECTS]: inspection.subProjects.length,
+		[SHEET_NAMES.CONTRACTORS]: inspection.contractors.length,
+		[SHEET_NAMES.CONTRACTS_TCP]: inspection.contractsTCP.length,
+		[SHEET_NAMES.CONTRACT_PAYMENTS]: inspection.contractPayments.length,
+		[SHEET_NAMES.USER_ACCOUNTS]: inspection.userAccounts.length
+	};
+	const tabReports = REQUIRED_SHEET_NAMES.map((sheetName) => {
+		const exists = verified.existingSheets.includes(sheetName);
+		const rawTable = verified.tables[sheetName] || [];
+		const rawHeaderRow = (rawTable[0] || []).map((c) => String(c || "").trim());
+		let effectiveLen = rawHeaderRow.length;
+		while (effectiveLen > 0 && rawHeaderRow[effectiveLen - 1] === "") effectiveLen--;
+		const liveHeaders = rawHeaderRow.slice(0, effectiveLen);
+		const blankHeaderColumns = liveHeaders.filter((h) => h === "").length;
+		const rawDataRows = rawTable.slice(1).filter((r) => hasAnyPopulatedCell(r)).length;
+		const parsedRows = parsedCountMap[sheetName] || 0;
+		const unparsedRows = Math.max(0, rawDataRows - parsedRows);
+		const warnings = [];
+		if (!exists) warnings.push("Worksheet tab is missing.");
+		else if (rawHeaderRow.length === 0) warnings.push("Row 1 header is empty.");
+		if (blankHeaderColumns > 0) warnings.push(`${blankHeaderColumns} blank interior column${blankHeaderColumns === 1 ? "" : "s"} found (Run Safe V3.1 Migration to delete).`);
+		if (unparsedRows > 0) warnings.push(`${unparsedRows} raw row(s) could not be mapped — verify Row 1 headers.`);
+		return {
+			sheetName,
+			exists,
+			liveHeaders,
+			blankHeaderColumns,
+			rawDataRows,
+			parsedRows,
+			unparsedRows,
+			warning: warnings.length > 0 ? warnings.join(" ") : void 0
+		};
+	});
+	const readOk = tabReports.every((t) => t.exists && t.unparsedRows === 0);
+	if (!includeWriteTest) return {
+		executedAt,
+		spreadsheetId: verified.spreadsheetId,
+		spreadsheetTitle: verified.title,
+		apiVersion: verified.apiVersion || health.apiVersion,
+		readOk,
+		readLatencyMs,
+		tabReports,
+		writeTestAttempted: false,
+		writeSteps: []
+	};
+	const testCode = `TEST-RW-${Date.now().toString().slice(-6)}`;
+	const writeSteps = [];
+	let created = false;
+	let allWriteOk = true;
+	const runStep = async (step, fn) => {
+		const t0 = performance.now();
+		try {
+			const detail = await fn();
+			writeSteps.push({
+				step,
+				ok: true,
+				detail,
+				latencyMs: Math.round(performance.now() - t0)
+			});
+			return true;
+		} catch (err) {
+			allWriteOk = false;
+			writeSteps.push({
+				step,
+				ok: false,
+				detail: err instanceof Error ? err.message : String(err),
+				latencyMs: Math.round(performance.now() - t0)
+			});
+			return false;
+		}
+	};
+	try {
+		if (await runStep("1. Append Temporary Test Row", async () => {
+			await appendSiteRow(target, {
+				siteCode: testCode,
+				siteName: "SiteTrack Diagnostic Probe (Auto-Deleted)",
+				developer: "Diagnostic",
+				location: "Temporary Test Row"
+			});
+			created = true;
+			return `Appended ${testCode} to Sites`;
+		})) {
+			await runStep("2. Verify Row Exists in Sheet", async () => {
+				const exists = await verifyRecordExistsViaAppsScript(target, SHEET_NAMES.SITES, testCode);
+				if (exists !== true) throw new Error(`Expected ${testCode} to exist in Sites after append, got ${String(exists)}.`);
+				return `Confirmed ${testCode} exists via verifyRecord`;
+			});
+			await runStep("3. Update Temporary Test Row", async () => {
+				await updateSiteRow(target, 0, {
+					siteCode: testCode,
+					siteName: "SiteTrack Diagnostic Probe (Updated)",
+					developer: "Diagnostic",
+					location: "Verified Update",
+					createdAt: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)
+				});
+				return `Updated ${testCode} in Sites`;
+			});
+			if (await runStep("4. Delete Temporary Test Row", async () => {
+				await deleteSiteRow(target, testCode, 0);
+				created = false;
+				return `Deleted ${testCode} from Sites`;
+			})) await runStep("5. Confirm Cleanup Removed Row", async () => {
+				const exists = await verifyRecordExistsViaAppsScript(target, SHEET_NAMES.SITES, testCode);
+				if (exists !== false) throw new Error(`Expected ${testCode} to be deleted from Sites, got ${String(exists)}.`);
+				return `Confirmed ${testCode} removed (zero residue)`;
+			});
+		}
+	} finally {
+		if (created) try {
+			await deleteSiteRow(target, testCode, 0);
+		} catch {}
+	}
+	return {
+		executedAt,
+		spreadsheetId: verified.spreadsheetId,
+		spreadsheetTitle: verified.title,
+		apiVersion: verified.apiVersion || health.apiVersion,
+		readOk,
+		readLatencyMs,
+		tabReports,
+		writeTestAttempted: true,
+		writeTestPassed: allWriteOk,
+		writeSteps
+	};
 }
 // src/lib/calculations.ts
 /**
@@ -13345,46 +13764,6 @@ function computeContractRollups(contractsTCP, contractPayments) {
 	}
 	return map;
 }
-function computePortfolioSummary(contractsTCP, contractRollups) {
-	let totalActiveTCP = 0;
-	let totalReceivedGross = 0;
-	let totalReceivedCheques = 0;
-	let totalRemainingBalance = 0;
-	let totalInFlightRFP = 0;
-	let totalRetentionTarget = 0;
-	let totalUnreleasedRetention = 0;
-	let totalSafeProgressRelease = 0;
-	let totalWithholdingTarget = 0;
-	let totalWithheldActual = 0;
-	for (const c of contractsTCP) {
-		if (c.contractStatus === "CANCEL") continue;
-		const r = contractRollups[c.contractId];
-		if (!r) continue;
-		totalActiveTCP = roundCurrency(totalActiveTCP + r.tcpAmount);
-		totalReceivedGross = roundCurrency(totalReceivedGross + r.receivedGrossDeducted);
-		totalReceivedCheques = roundCurrency(totalReceivedCheques + r.receivedChequePaid);
-		totalRemainingBalance = roundCurrency(totalRemainingBalance + r.remainingTCPAfterReceived);
-		totalInFlightRFP = roundCurrency(totalInFlightRFP + r.inFlightRFPAmount);
-		totalRetentionTarget = roundCurrency(totalRetentionTarget + r.retentionTargetAmount);
-		totalUnreleasedRetention = roundCurrency(totalUnreleasedRetention + r.unreleasedRetentionHoldback);
-		totalSafeProgressRelease = roundCurrency(totalSafeProgressRelease + r.safeRemainingProgressBillable);
-		totalWithholdingTarget = roundCurrency(totalWithholdingTarget + r.withholdingTargetAmount);
-		totalWithheldActual = roundCurrency(totalWithheldActual + r.withholdingAlreadyDeducted);
-	}
-	return {
-		totalActiveTCP,
-		totalReceivedGross,
-		totalReceivedCheques,
-		totalRemainingBalance,
-		totalInFlightRFP,
-		totalRetentionTarget,
-		totalUnreleasedRetention,
-		totalSafeProgressRelease,
-		totalWithholdingTarget,
-		totalWithheldActual,
-		totalRemainingWithholding: Math.max(0, roundCurrency(totalWithholdingTarget - totalWithheldActual))
-	};
-}
 /**
 * Validates referential integrity before deleting a record from any worksheet.
 */
@@ -13394,7 +13773,7 @@ function checkDeleteReferentialIntegrity(params) {
 		const linked = projects.filter((p) => p.siteCode.toUpperCase() === id.toUpperCase());
 		if (linked.length > 0) return {
 			allowed: false,
-			reason: `Cannot delete Site "${id}": ${linked.length} Main Project(s) reference this Site (${linked.slice(0, 3).map((p) => p.mainProjectCode).join(", ")}).`
+			reason: `Cannot delete Site "${id}": ${linked.length} Project(s) reference this Site (${linked.slice(0, 3).map((p) => `${p.projectId}${p.projectName ? ` (${p.projectName})` : ""}`).join(", ")}).`
 		};
 	}
 	if (entity === "projectType") {
@@ -13672,28 +14051,26 @@ var DEFAULT_PORTABLE_DATASET = {
 	projects: [{
 		rowNumber: 2,
 		projectId: "PRJ-1001",
-		mainProjectCode: "SITE1-ST7-1601",
+		projectName: "Sample Block 16 Lot 01",
 		siteCode: "SITE1",
 		siteName: "Northgate Residential Phase 1 (Sample)",
 		developer: "Sample Development Corp",
 		typeCode: "ST7",
 		typeName: "Standard Unit Utility & Power Package",
 		unitIdentifier: "1601",
-		projectName: "Sample Block 16 Lot 01",
 		status: "In Progress",
 		createdAt: "2025-10-15",
 		updatedAt: "2026-10-30"
 	}, {
 		rowNumber: 3,
 		projectId: "PRJ-1002",
-		mainProjectCode: "SITE2-MEP-2204",
+		projectName: "Sample North Podium Feeder & Switchgear",
 		siteCode: "SITE2",
 		siteName: "Central Commercial Annex (Sample)",
 		developer: "Example Estates Inc.",
 		typeCode: "MEP",
 		typeName: "Mechanical, Electrical & Plumbing (MEPF)",
 		unitIdentifier: "2204",
-		projectName: "Sample North Podium Feeder & Switchgear",
 		status: "Started",
 		createdAt: "2026-08-10",
 		updatedAt: "2026-11-01"
@@ -13703,8 +14080,6 @@ var DEFAULT_PORTABLE_DATASET = {
 			rowNumber: 2,
 			subProjectId: "SUB-2001",
 			projectId: "PRJ-1001",
-			mainProjectCode: "SITE1-ST7-1601",
-			subProjectCode: "SITE1-ST7-1601-LoadSched",
 			subProjectName: "Sign and Seal of Electrical Load Schedule",
 			status: "Completed",
 			progress: 100,
@@ -13716,8 +14091,6 @@ var DEFAULT_PORTABLE_DATASET = {
 			rowNumber: 3,
 			subProjectId: "SUB-2002",
 			projectId: "PRJ-1001",
-			mainProjectCode: "SITE1-ST7-1601",
-			subProjectCode: "SITE1-ST7-1601-MBase",
 			subProjectName: "Meter Base Installation (Labor & Materials)",
 			status: "In Progress",
 			progress: 95,
@@ -13729,8 +14102,6 @@ var DEFAULT_PORTABLE_DATASET = {
 			rowNumber: 4,
 			subProjectId: "SUB-2003",
 			projectId: "PRJ-1001",
-			mainProjectCode: "SITE1-ST7-1601",
-			subProjectCode: "SITE1-ST7-1601-SD",
 			subProjectName: "Utility Service Deposit",
 			status: "Started",
 			progress: 50,
@@ -13742,8 +14113,6 @@ var DEFAULT_PORTABLE_DATASET = {
 			rowNumber: 5,
 			subProjectId: "SUB-2004",
 			projectId: "PRJ-1001",
-			mainProjectCode: "SITE1-ST7-1601",
-			subProjectCode: "SITE1-ST7-1601-CA",
 			subProjectName: "Utility Line Extension Advance",
 			status: "Started",
 			progress: 50,
@@ -13755,8 +14124,6 @@ var DEFAULT_PORTABLE_DATASET = {
 			rowNumber: 6,
 			subProjectId: "SUB-2005",
 			projectId: "PRJ-1002",
-			mainProjectCode: "SITE2-MEP-2204",
-			subProjectCode: "SITE2-MEP-2204-SWG",
 			subProjectName: "Main Low-Voltage Switchgear Assembly",
 			status: "In Progress",
 			progress: 30,
@@ -13771,11 +14138,9 @@ var DEFAULT_PORTABLE_DATASET = {
 			contractId: "CON-3001",
 			tcpId: "TCP-0001",
 			parentContractId: "",
-			subProjectId: "SUB-2001",
-			subProjectCode: "SITE1-ST7-1601-LoadSched",
-			subProjectName: "Sign and Seal of Electrical Load Schedule",
 			projectId: "PRJ-1001",
-			mainProjectCode: "SITE1-ST7-1601",
+			subProjectId: "SUB-2001",
+			subProjectName: "Sign and Seal of Electrical Load Schedule",
 			tcpType: "Original",
 			tcpAmount: 1120,
 			contractorCode: "CTR-0001",
@@ -13810,11 +14175,9 @@ var DEFAULT_PORTABLE_DATASET = {
 			contractId: "CON-3002",
 			tcpId: "TCP-0002",
 			parentContractId: "",
-			subProjectId: "SUB-2002",
-			subProjectCode: "SITE1-ST7-1601-MBase",
-			subProjectName: "Meter Base Installation (Labor & Materials)",
 			projectId: "PRJ-1001",
-			mainProjectCode: "SITE1-ST7-1601",
+			subProjectId: "SUB-2002",
+			subProjectName: "Meter Base Installation (Labor & Materials)",
 			tcpType: "Original",
 			tcpAmount: 1e5,
 			contractorCode: "CTR-0002",
@@ -13849,11 +14212,9 @@ var DEFAULT_PORTABLE_DATASET = {
 			contractId: "CON-3003",
 			tcpId: "TCP-0003",
 			parentContractId: "",
-			subProjectId: "SUB-2003",
-			subProjectCode: "SITE1-ST7-1601-SD",
-			subProjectName: "Utility Service Deposit",
 			projectId: "PRJ-1001",
-			mainProjectCode: "SITE1-ST7-1601",
+			subProjectId: "SUB-2003",
+			subProjectName: "Utility Service Deposit",
 			tcpType: "Original",
 			tcpAmount: 6e4,
 			contractorCode: "CTR-0003",
@@ -13888,11 +14249,9 @@ var DEFAULT_PORTABLE_DATASET = {
 			contractId: "CON-3004",
 			tcpId: "TCP-0004",
 			parentContractId: "",
-			subProjectId: "SUB-2004",
-			subProjectCode: "SITE1-ST7-1601-CA",
-			subProjectName: "Utility Line Extension Advance",
 			projectId: "PRJ-1001",
-			mainProjectCode: "SITE1-ST7-1601",
+			subProjectId: "SUB-2004",
+			subProjectName: "Utility Line Extension Advance",
 			tcpType: "Original",
 			tcpAmount: 25e4,
 			contractorCode: "CTR-0003",
@@ -13927,11 +14286,9 @@ var DEFAULT_PORTABLE_DATASET = {
 			contractId: "CON-3005",
 			tcpId: "TCP-0005",
 			parentContractId: "",
-			subProjectId: "SUB-2005",
-			subProjectCode: "SITE2-MEP-2204-SWG",
-			subProjectName: "Main Low-Voltage Switchgear Assembly",
 			projectId: "PRJ-1002",
-			mainProjectCode: "SITE2-MEP-2204",
+			subProjectId: "SUB-2005",
+			subProjectName: "Main Low-Voltage Switchgear Assembly",
 			tcpType: "Original",
 			tcpAmount: 448e3,
 			contractorCode: "CTR-0004",
@@ -13967,9 +14324,8 @@ var DEFAULT_PORTABLE_DATASET = {
 			rowNumber: 2,
 			paymentId: "PAY-4001",
 			contractId: "CON-3001",
+			projectId: "PRJ-1001",
 			subProjectId: "SUB-2001",
-			subProjectCode: "SITE1-ST7-1601-LoadSched",
-			mainProjectCode: "SITE1-ST7-1601",
 			contractorCode: "CTR-0001",
 			contractorName: "Sample Power Engineering Services",
 			billingType: "Final Billing",
@@ -13993,9 +14349,8 @@ var DEFAULT_PORTABLE_DATASET = {
 			rowNumber: 3,
 			paymentId: "PAY-4002",
 			contractId: "CON-3002",
+			projectId: "PRJ-1001",
 			subProjectId: "SUB-2002",
-			subProjectCode: "SITE1-ST7-1601-MBase",
-			mainProjectCode: "SITE1-ST7-1601",
 			contractorCode: "CTR-0002",
 			contractorName: "Demo Electrical & Civil Builders",
 			billingType: "Downpayment (DP)",
@@ -14019,9 +14374,8 @@ var DEFAULT_PORTABLE_DATASET = {
 			rowNumber: 4,
 			paymentId: "PAY-4003",
 			contractId: "CON-3004",
+			projectId: "PRJ-1001",
 			subProjectId: "SUB-2004",
-			subProjectCode: "SITE1-ST7-1601-CA",
-			mainProjectCode: "SITE1-ST7-1601",
 			contractorCode: "CTR-0003",
 			contractorName: "Sample Electric Utility Co.",
 			billingType: "Progress Billing",
@@ -14045,9 +14399,8 @@ var DEFAULT_PORTABLE_DATASET = {
 			rowNumber: 5,
 			paymentId: "PAY-4004",
 			contractId: "CON-3003",
+			projectId: "PRJ-1001",
 			subProjectId: "SUB-2003",
-			subProjectCode: "SITE1-ST7-1601-SD",
-			mainProjectCode: "SITE1-ST7-1601",
 			contractorCode: "CTR-0003",
 			contractorName: "Sample Electric Utility Co.",
 			billingType: "Progress Billing",
@@ -14071,9 +14424,8 @@ var DEFAULT_PORTABLE_DATASET = {
 			rowNumber: 6,
 			paymentId: "PAY-4005",
 			contractId: "CON-3002",
+			projectId: "PRJ-1001",
 			subProjectId: "SUB-2002",
-			subProjectCode: "SITE1-ST7-1601-MBase",
-			mainProjectCode: "SITE1-ST7-1601",
 			contractorCode: "CTR-0002",
 			contractorName: "Demo Electrical & Civil Builders",
 			billingType: "Progress Billing",
@@ -14386,9 +14738,9 @@ function buildPortableIndexHtml(target, initialDataJsonStr, connectionBootstrap)
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>${title}</title>
-    <meta name="description" content="Self-contained construction project status tracker, sub-project TCP contract manager, BIR tax calculator, and printable ledger dashboard." />
+    <meta name="description" content="Self-contained construction project status tracker, sub-project TCP contract manager, BIR tax calculator, and printable ledger reports." />
     <meta property="og:title" content="${title}" />
-    <meta property="og:description" content="Self-contained construction project status tracker, sub-project TCP contract manager, BIR tax calculator, and printable ledger dashboard." />
+    <meta property="og:description" content="Self-contained construction project status tracker, sub-project TCP contract manager, BIR tax calculator, and printable ledger reports." />
     <meta property="og:type" content="website" />
     <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
@@ -14778,15 +15130,16 @@ function validatePortablePackageEntries(target, entries) {
 * or ./exports/portable-bundle-manifest.json (with fallback to ./app.js and ./style.css).
 */
 async function loadPortableAssetBundle() {
+	const bust = Date.now();
 	try {
-		const res = await fetch("./portable-bundle-manifest.json", { cache: "no-store" });
+		const res = await fetch(`./portable-bundle-manifest.json?t=${bust}`, { cache: "no-store" });
 		if (res.ok) {
 			const data = await res.json();
 			if (data && data.compiledJs && data.compiledJs.length > 5e4 && data.compiledCss) return data;
 		}
 	} catch {}
 	try {
-		const [jsRes, cssRes] = await Promise.all([fetch("./app.js", { cache: "no-store" }), fetch("./style.css", { cache: "no-store" })]);
+		const [jsRes, cssRes] = await Promise.all([fetch(`./app.js?t=${bust}`, { cache: "no-store" }), fetch(`./style.css?t=${bust}`, { cache: "no-store" })]);
 		if (jsRes.ok && cssRes.ok) {
 			const jsText = await jsRes.text();
 			const cssText = await cssRes.text();
@@ -14895,6 +15248,16 @@ var createLucideIcon = (iconName, iconNode) => {
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var Activity = createLucideIcon("activity", [["path", {
+	d: "M22 12h-2.48a2 2 0 0 0-1.93 1.46l-2.35 8.36a.25.25 0 0 1-.48 0L9.24 2.18a.25.25 0 0 0-.48 0l-2.35 8.36A2 2 0 0 1 4.49 12H2",
+	key: "169zse"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var ArrowLeft = createLucideIcon("arrow-left", [["path", {
 	d: "m12 19-7-7 7-7",
 	key: "1l729n"
@@ -14953,6 +15316,32 @@ var Ban = createLucideIcon("ban", [["path", {
 	cy: "12",
 	r: "10",
 	key: "1mglay"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var BookMarked = createLucideIcon("book-marked", [["path", {
+	d: "M10 2v8l3-3 3 3V2",
+	key: "sqw3rj"
+}], ["path", {
+	d: "M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H19a1 1 0 0 1 1 1v18a1 1 0 0 1-1 1H6.5a1 1 0 0 1 0-5H20",
+	key: "k3hazp"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var BookOpen = createLucideIcon("book-open", [["path", {
+	d: "M12 7v14",
+	key: "1akyts"
+}], ["path", {
+	d: "M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z",
+	key: "ruj8y"
 }]]);
 /**
 * @license lucide-react v0.546.0 - ISC
@@ -15038,40 +15427,6 @@ var Calculator = createLucideIcon("calculator", [
 	["path", {
 		d: "M8 18h.01",
 		key: "lrp35t"
-	}]
-]);
-/**
-* @license lucide-react v0.546.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
-var CalendarClock = createLucideIcon("calendar-clock", [
-	["path", {
-		d: "M16 14v2.2l1.6 1",
-		key: "fo4ql5"
-	}],
-	["path", {
-		d: "M16 2v4",
-		key: "4m81vk"
-	}],
-	["path", {
-		d: "M21 7.5V6a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h3.5",
-		key: "1osxxc"
-	}],
-	["path", {
-		d: "M3 10h5",
-		key: "r794hk"
-	}],
-	["path", {
-		d: "M8 2v4",
-		key: "1cmpym"
-	}],
-	["circle", {
-		cx: "16",
-		cy: "16",
-		r: "6",
-		key: "qoo3c4"
 	}]
 ]);
 /**
@@ -15228,21 +15583,6 @@ var ClipboardCopy = createLucideIcon("clipboard-copy", [
 		key: "5dvupr"
 	}]
 ]);
-/**
-* @license lucide-react v0.546.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
-var Clock = createLucideIcon("clock", [["path", {
-	d: "M12 6v6l4 2",
-	key: "mmk7yg"
-}], ["circle", {
-	cx: "12",
-	cy: "12",
-	r: "10",
-	key: "1mglay"
-}]]);
 /**
 * @license lucide-react v0.546.0 - ISC
 *
@@ -15690,46 +16030,6 @@ var Layers = createLucideIcon("layers", [
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var LayoutDashboard = createLucideIcon("layout-dashboard", [
-	["rect", {
-		width: "7",
-		height: "9",
-		x: "3",
-		y: "3",
-		rx: "1",
-		key: "10lvy0"
-	}],
-	["rect", {
-		width: "7",
-		height: "5",
-		x: "14",
-		y: "3",
-		rx: "1",
-		key: "16une8"
-	}],
-	["rect", {
-		width: "7",
-		height: "9",
-		x: "14",
-		y: "12",
-		rx: "1",
-		key: "1hutg5"
-	}],
-	["rect", {
-		width: "7",
-		height: "5",
-		x: "3",
-		y: "16",
-		rx: "1",
-		key: "ldoo1y"
-	}]
-]);
-/**
-* @license lucide-react v0.546.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
 var Link2 = createLucideIcon("link-2", [
 	["path", {
 		d: "M9 17H7A5 5 0 0 1 7 7h2",
@@ -15796,78 +16096,10 @@ var MapPin = createLucideIcon("map-pin", [["path", {
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var Menu = createLucideIcon("menu", [
-	["path", {
-		d: "M4 5h16",
-		key: "1tepv9"
-	}],
-	["path", {
-		d: "M4 12h16",
-		key: "1lakjw"
-	}],
-	["path", {
-		d: "M4 19h16",
-		key: "1djgab"
-	}]
-]);
-/**
-* @license lucide-react v0.546.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
 var Moon = createLucideIcon("moon", [["path", {
 	d: "M20.985 12.486a9 9 0 1 1-9.473-9.472c.405-.022.617.46.402.803a6 6 0 0 0 8.268 8.268c.344-.215.825-.004.803.401",
 	key: "kfwtm"
 }]]);
-/**
-* @license lucide-react v0.546.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
-var PanelLeftClose = createLucideIcon("panel-left-close", [
-	["rect", {
-		width: "18",
-		height: "18",
-		x: "3",
-		y: "3",
-		rx: "2",
-		key: "afitv7"
-	}],
-	["path", {
-		d: "M9 3v18",
-		key: "fh3hqa"
-	}],
-	["path", {
-		d: "m16 15-3-3 3-3",
-		key: "14y99z"
-	}]
-]);
-/**
-* @license lucide-react v0.546.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
-var PanelLeftOpen = createLucideIcon("panel-left-open", [
-	["rect", {
-		width: "18",
-		height: "18",
-		x: "3",
-		y: "3",
-		rx: "2",
-		key: "afitv7"
-	}],
-	["path", {
-		d: "M9 3v18",
-		key: "fh3hqa"
-	}],
-	["path", {
-		d: "m14 9 3 3-3 3",
-		key: "8010ee"
-	}]
-]);
 /**
 * @license lucide-react v0.546.0 - ISC
 *
@@ -15893,6 +16125,16 @@ var Pencil = createLucideIcon("pencil", [["path", {
 }], ["path", {
 	d: "m15 5 4 4",
 	key: "1mk7zo"
+}]]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var Play = createLucideIcon("play", [["path", {
+	d: "M5 5a2 2 0 0 1 3.008-1.728l11.997 6.998a2 2 0 0 1 .003 3.458l-12 7A2 2 0 0 1 5 19z",
+	key: "10ikf1"
 }]]);
 /**
 * @license lucide-react v0.546.0 - ISC
@@ -16036,34 +16278,6 @@ var Server = createLucideIcon("server", [
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
-var Settings2 = createLucideIcon("settings-2", [
-	["path", {
-		d: "M14 17H5",
-		key: "gfn3mx"
-	}],
-	["path", {
-		d: "M19 7h-9",
-		key: "6i9tg"
-	}],
-	["circle", {
-		cx: "17",
-		cy: "17",
-		r: "3",
-		key: "18b49y"
-	}],
-	["circle", {
-		cx: "7",
-		cy: "7",
-		r: "3",
-		key: "dfmy0x"
-	}]
-]);
-/**
-* @license lucide-react v0.546.0 - ISC
-*
-* This source code is licensed under the ISC license.
-* See the LICENSE file in the root directory of this source tree.
-*/
 var ShieldAlert = createLucideIcon("shield-alert", [
 	["path", {
 		d: "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z",
@@ -16195,6 +16409,32 @@ var SlidersHorizontal = createLucideIcon("sliders-horizontal", [
 * This source code is licensed under the ISC license.
 * See the LICENSE file in the root directory of this source tree.
 */
+var Sparkles = createLucideIcon("sparkles", [
+	["path", {
+		d: "M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z",
+		key: "1s2grr"
+	}],
+	["path", {
+		d: "M20 2v4",
+		key: "1rf3ol"
+	}],
+	["path", {
+		d: "M22 4h-4",
+		key: "gwowj6"
+	}],
+	["circle", {
+		cx: "4",
+		cy: "20",
+		r: "2",
+		key: "6kqj1y"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
 var Sun = createLucideIcon("sun", [
 	["circle", {
 		cx: "12",
@@ -16281,6 +16521,28 @@ var TriangleAlert = createLucideIcon("triangle-alert", [
 	["path", {
 		d: "M12 17h.01",
 		key: "p32p05"
+	}]
+]);
+/**
+* @license lucide-react v0.546.0 - ISC
+*
+* This source code is licensed under the ISC license.
+* See the LICENSE file in the root directory of this source tree.
+*/
+var UserCheck = createLucideIcon("user-check", [
+	["path", {
+		d: "m16 11 2 2 4-4",
+		key: "9rsbq5"
+	}],
+	["path", {
+		d: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2",
+		key: "1yyitq"
+	}],
+	["circle", {
+		cx: "9",
+		cy: "7",
+		r: "4",
+		key: "nufk8"
 	}]
 ]);
 /**
@@ -16568,7 +16830,7 @@ var ConfirmActionModal = ({ config, isSubmitting, errorMessage, onClose }) => {
 	});
 };
 // src/lib/appsScriptTemplate.ts
-var APPS_SCRIPT_CODE_GS = "/**\n * SiteTrack Pro — Google Apps Script Web App Database Bridge (Code.gs)\n * API Version: 2.1.0\n *\n * Target Spreadsheet ID (preserved): 1HNmAdZe7POIzIm9mCUPxQJL7p9BoBZEO1hXq6PZNs5M\n *\n * Preserved 8-Worksheet Schema (exact tab names & column orders):\n *   1. Sites             (A:E — 5 cols)  PK: SiteCode (Col A)\n *   2. ProjectTypes      (A:E — 5 cols)  PK: TypeCode (Col A)\n *   3. Projects          (A:L — 12 cols) PK: ProjectID (Col A)\n *   4. SubProjects       (A:J — 10 cols) PK: SubProjectID (Col A)\n *   5. Contractors       (A:G — 7 cols)  PK: ContractorCode (Col A)\n *   6. ContractsTCP      (A:W — 23 cols) PK: ContractID (Col A)\n *   7. ContractPayments  (A:W — 23 cols) PK: PaymentID (Col A)\n *   8. UserAccounts      (A:K — 11 cols) PK: UserID (Col A)\n *\n * Supported GET actions:\n *   - healthCheck     : Verifies spreadsheet ID, worksheets, server timestamp & API version\n *   - ping            : Backward-compatible alias of healthCheck\n *   - inspectAndLoad  : Returns verified metadata + all 8 worksheet tables (no auto-seeding)\n *   - verifyRecord    : Checks if a primary key exists in a worksheet (used for timeout commit checks)\n *\n * Supported POST actions (serialized via LockService + SpreadsheetApp.flush()):\n *   - initializeSchema: Creates missing tabs/headers (optional starter seed for empty lookup tabs)\n *   - appendRow       : Appends a validated row with duplicate primary-key blocking\n *   - appendRows      : Atomically pre-validates and appends multiple rows across sheets\n *   - updateRow       : Updates an existing row verified by primary key\n *   - deleteRow       : Deletes an existing row verified by primary key\n *\n * Deployment Instructions:\n *   1. Open your Google Sheet -> Extensions -> Apps Script.\n *   2. Paste this entire file into Code.gs and Save.\n *   3. Click Deploy -> Manage deployments (or New deployment) -> Web app.\n *   4. Execute as: \"Me\" | Who has access: \"Anyone\".\n *      NOTE: Public Web App access is intended for internal/development testing prior to\n *      production authentication. Add token/OAuth verification before public internet exposure.\n *   5. Copy the Web App URL (https://script.google.com/macros/s/.../exec) into SiteTrack Pro.\n */\n\nvar API_VERSION = '2.1.0';\nvar DEFAULT_SPREADSHEET_ID = '1HNmAdZe7POIzIm9mCUPxQJL7p9BoBZEO1hXq6PZNs5M';\n\nvar REQUIRED_SHEETS = [\n  'Sites',\n  'ProjectTypes',\n  'Projects',\n  'SubProjects',\n  'Contractors',\n  'ContractsTCP',\n  'ContractPayments',\n  'UserAccounts',\n];\n\nvar SHEET_HEADERS = {\n  Sites: ['SiteCode', 'SiteName', 'Developer', 'Location', 'CreatedAt'],\n  ProjectTypes: ['TypeCode', 'TypeName', 'Description', 'Active', 'CreatedAt'],\n  Projects: [\n    'ProjectID',\n    'MainProjectCode',\n    'SiteCode',\n    'SiteName',\n    'Developer',\n    'TypeCode',\n    'TypeName',\n    'UnitIdentifier',\n    'ProjectName',\n    'Status',\n    'CreatedAt',\n    'UpdatedAt',\n  ],\n  SubProjects: [\n    'SubProjectID',\n    'ProjectID',\n    'MainProjectCode',\n    'SubProjectCode',\n    'SubProjectName',\n    'Status',\n    'Progress',\n    'TargetDate',\n    'Remarks',\n    'UpdatedAt',\n  ],\n  Contractors: [\n    'ContractorCode',\n    'ContractorName',\n    'Specialty',\n    'ContactPerson',\n    'ContactInfo',\n    'Active',\n    'CreatedAt',\n  ],\n  ContractsTCP: [\n    'ContractID',\n    'SubProjectID',\n    'SubProjectCode',\n    'SubProjectName',\n    'ProjectID',\n    'MainProjectCode',\n    'TCPType',\n    'TCPAmount',\n    'ContractorCode',\n    'ContractorName',\n    'ContractStatus',\n    'AwardDate',\n    'Remarks',\n    'UpdatedAt',\n    'DPPercent',\n    'ProgressBillingPercent',\n    'RetentionPercent',\n    'HasWithholdingTax',\n    'WithholdingTaxPercent',\n    'PaymentTermsNotes',\n    'TCPID',\n    'ParentContractID',\n    'BIRTaxBreakdownJSON',\n  ],\n  ContractPayments: [\n    'PaymentID',\n    'ContractID',\n    'SubProjectID',\n    'SubProjectCode',\n    'MainProjectCode',\n    'ContractorCode',\n    'ContractorName',\n    'BillingType',\n    'PaymentStatus',\n    'RFPNumber',\n    'RFPDate',\n    'RFPAmount',\n    'RFPPayee',\n    'RetentionDeducted',\n    'RFPRemarks',\n    'CVNumber',\n    'CVDate',\n    'ChequeAmount',\n    'WithheldAmount',\n    'ReceiptType',\n    'ReceiptNumber',\n    'ReceiptDate',\n    'UpdatedAt',\n  ],\n  UserAccounts: [\n    'UserID',\n    'FullName',\n    'Email',\n    'RoleTitle',\n    'Department',\n    'Phone',\n    'Status',\n    'BioNotes',\n    'PermissionsJSON',\n    'CreatedAt',\n    'UpdatedAt',\n  ],\n};\n\nfunction jsonResponse(payload) {\n  return ContentService.createTextOutput(JSON.stringify(payload)).setMimeType(\n    ContentService.MimeType.JSON\n  );\n}\n\nfunction isValidSpreadsheetIdFormat(id) {\n  return /^[a-zA-Z0-9_-]{15,80}$/.test(id);\n}\n\nfunction getSpreadsheet(requestedId) {\n  var raw = (requestedId || '').toString().trim();\n  var id = raw || DEFAULT_SPREADSHEET_ID;\n\n  if (!isValidSpreadsheetIdFormat(id)) {\n    throw new Error(\n      'Invalid Spreadsheet ID format: \"' +\n        id +\n        '\". Expected a Google Sheets document ID.'\n    );\n  }\n\n  var ss = null;\n  try {\n    ss = SpreadsheetApp.openById(id);\n  } catch (err) {\n    // Only fall back to container-bound active spreadsheet if its ID matches exactly\n    var active = SpreadsheetApp.getActiveSpreadsheet();\n    if (active && active.getId() === id) {\n      ss = active;\n    } else {\n      throw new Error(\n        'Unable to open spreadsheet \"' +\n          id +\n          '\". Ensure the Apps Script owner has Editor access to this spreadsheet. Details: ' +\n          (err && err.message ? err.message : String(err))\n      );\n    }\n  }\n\n  if (!ss || ss.getId() !== id) {\n    throw new Error(\n      'Spreadsheet ID mismatch: requested \"' +\n        id +\n        '\" but opened \"' +\n        (ss ? ss.getId() : 'none') +\n        '\".'\n    );\n  }\n\n  return ss;\n}\n\nfunction normalizeCellValue(val) {\n  if (val === null || val === undefined) return '';\n  if (val instanceof Date) {\n    return Utilities.formatDate(\n      val,\n      Session.getScriptTimeZone() || 'UTC',\n      'yyyy-MM-dd'\n    );\n  }\n  if (typeof val === 'boolean') {\n    return val ? 'TRUE' : 'FALSE';\n  }\n  return String(val);\n}\n\nfunction buildHealthPayload(ss) {\n  var existingSheets = [];\n  var missingSheets = [];\n  for (var i = 0; i < REQUIRED_SHEETS.length; i++) {\n    var name = REQUIRED_SHEETS[i];\n    if (ss.getSheetByName(name)) {\n      existingSheets.push(name);\n    } else {\n      missingSheets.push(name);\n    }\n  }\n  var nowIso = new Date().toISOString();\n  return {\n    spreadsheetId: ss.getId(),\n    title: ss.getName(),\n    spreadsheetUrl: ss.getUrl(),\n    existingSheets: existingSheets,\n    missingSheets: missingSheets,\n    isSchemaReady: missingSheets.length === 0,\n    serverTimestamp: nowIso,\n    timestamp: nowIso,\n    apiVersion: API_VERSION,\n  };\n}\n\nfunction inspectSpreadsheetData(ss) {\n  var existingSheets = [];\n  var missingSheets = [];\n  var tables = {};\n\n  for (var i = 0; i < REQUIRED_SHEETS.length; i++) {\n    var name = REQUIRED_SHEETS[i];\n    var sheet = ss.getSheetByName(name);\n    if (!sheet) {\n      missingSheets.push(name);\n      tables[name] = [];\n      continue;\n    }\n    existingSheets.push(name);\n    var lastRow = sheet.getLastRow();\n    var lastCol = Math.max(sheet.getLastColumn(), SHEET_HEADERS[name].length);\n    if (lastRow === 0) {\n      tables[name] = [];\n    } else {\n      var rawValues = sheet.getRange(1, 1, lastRow, lastCol).getValues();\n      var normalized = [];\n      for (var r = 0; r < rawValues.length; r++) {\n        var rowOut = [];\n        for (var c = 0; c < rawValues[r].length; c++) {\n          rowOut.push(normalizeCellValue(rawValues[r][c]));\n        }\n        normalized.push(rowOut);\n      }\n      tables[name] = normalized;\n    }\n  }\n\n  var nowIso = new Date().toISOString();\n  return {\n    spreadsheetId: ss.getId(),\n    title: ss.getName(),\n    spreadsheetUrl: ss.getUrl(),\n    existingSheets: existingSheets,\n    missingSheets: missingSheets,\n    isSchemaReady: missingSheets.length === 0,\n    lastSyncedAt: nowIso,\n    serverTimestamp: nowIso,\n    apiVersion: API_VERSION,\n    tables: tables,\n  };\n}\n\nfunction normalizeRowToWidth(sheetName, values) {\n  var headers = SHEET_HEADERS[sheetName];\n  if (!headers) {\n    throw new Error('Unknown worksheet: ' + sheetName);\n  }\n  if (!Array.isArray(values)) {\n    throw new Error('Row values must be an array.');\n  }\n  var out = [];\n  for (var i = 0; i < headers.length; i++) {\n    out.push(\n      i < values.length && values[i] !== undefined && values[i] !== null\n        ? values[i]\n        : ''\n    );\n  }\n  return out;\n}\n\nfunction ensureSheetWithHeaders(ss, sheetName) {\n  var headers = SHEET_HEADERS[sheetName];\n  if (!headers) {\n    throw new Error('Unknown worksheet: ' + sheetName);\n  }\n  var sheet = ss.getSheetByName(sheetName);\n  if (!sheet) {\n    sheet = ss.insertSheet(sheetName);\n  }\n  if (sheet.getLastRow() === 0) {\n    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);\n    sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');\n  }\n  return sheet;\n}\n\nfunction findRowByPrimaryKey(sheet, recordId, fallbackRowNumber) {\n  var targetKey = (recordId || '').toString().trim().toUpperCase();\n  var lastRow = sheet.getLastRow();\n  if (lastRow >= 2 && targetKey) {\n    var keyCol = sheet.getRange(2, 1, lastRow - 1, 1).getValues();\n    for (var i = 0; i < keyCol.length; i++) {\n      var cellKey = (keyCol[i][0] || '').toString().trim().toUpperCase();\n      if (cellKey === targetKey) {\n        return i + 2;\n      }\n    }\n  }\n  if (\n    typeof fallbackRowNumber === 'number' &&\n    fallbackRowNumber >= 2 &&\n    fallbackRowNumber <= lastRow\n  ) {\n    var existingKey = (sheet.getRange(fallbackRowNumber, 1).getValue() || '')\n      .toString()\n      .trim()\n      .toUpperCase();\n    if (!targetKey || existingKey === targetKey) {\n      return fallbackRowNumber;\n    }\n  }\n  return -1;\n}\n\nfunction doGet(e) {\n  try {\n    var params = (e && e.parameter) || {};\n    var action = (params.action || 'inspectAndLoad').toString().trim();\n    var spreadsheetId = (params.spreadsheetId || '').toString().trim();\n    var ss = getSpreadsheet(spreadsheetId);\n\n    if (action === 'healthCheck' || action === 'ping') {\n      return jsonResponse({\n        ok: true,\n        action: action,\n        data: buildHealthPayload(ss),\n      });\n    }\n\n    if (action === 'verifyRecord') {\n      var vSheetName = (params.sheetName || '').toString().trim();\n      var vRecordId = (params.recordId || '').toString().trim();\n      if (!SHEET_HEADERS[vSheetName]) {\n        throw new Error('Unknown worksheet: ' + vSheetName);\n      }\n      if (!vRecordId) {\n        throw new Error('recordId is required for verifyRecord.');\n      }\n      var vSheet = ss.getSheetByName(vSheetName);\n      var foundRow = vSheet ? findRowByPrimaryKey(vSheet, vRecordId, -1) : -1;\n      return jsonResponse({\n        ok: true,\n        action: 'verifyRecord',\n        data: {\n          spreadsheetId: ss.getId(),\n          sheetName: vSheetName,\n          recordId: vRecordId,\n          exists: foundRow !== -1,\n          rowNumber: foundRow,\n          serverTimestamp: new Date().toISOString(),\n          apiVersion: API_VERSION,\n        },\n      });\n    }\n\n    if (action === 'inspectAndLoad') {\n      return jsonResponse({\n        ok: true,\n        action: 'inspectAndLoad',\n        data: inspectSpreadsheetData(ss),\n      });\n    }\n\n    return jsonResponse({\n      ok: false,\n      error: 'Unsupported GET action: ' + action,\n      apiVersion: API_VERSION,\n    });\n  } catch (err) {\n    return jsonResponse({\n      ok: false,\n      error: err && err.message ? err.message : String(err),\n      apiVersion: API_VERSION,\n    });\n  }\n}\n\nfunction doPost(e) {\n  var lock = LockService.getScriptLock();\n  var lockAcquired = false;\n\n  try {\n    lock.waitLock(20000);\n    lockAcquired = true;\n\n    var rawBody =\n      e && e.postData && e.postData.contents ? e.postData.contents : '{}';\n    var payload;\n    try {\n      payload = JSON.parse(rawBody);\n    } catch (parseErr) {\n      throw new Error('Invalid JSON request payload.');\n    }\n\n    var action = (payload.action || '').toString().trim();\n    var ss = getSpreadsheet(payload.spreadsheetId);\n\n    if (action === 'initializeSchema') {\n      var seedData = payload.seedData || null;\n      for (var i = 0; i < REQUIRED_SHEETS.length; i++) {\n        var tabName = REQUIRED_SHEETS[i];\n        var sheet = ensureSheetWithHeaders(ss, tabName);\n        if (\n          seedData &&\n          Array.isArray(seedData[tabName]) &&\n          seedData[tabName].length > 0 &&\n          sheet.getLastRow() <= 1\n        ) {\n          var normalizedSeed = seedData[tabName].map(function (row) {\n            return normalizeRowToWidth(tabName, row);\n          });\n          sheet\n            .getRange(2, 1, normalizedSeed.length, SHEET_HEADERS[tabName].length)\n            .setValues(normalizedSeed);\n        }\n      }\n      SpreadsheetApp.flush();\n      return jsonResponse({\n        ok: true,\n        action: 'initializeSchema',\n        data: inspectSpreadsheetData(ss),\n      });\n    }\n\n    if (action === 'appendRow') {\n      var sheetName = (payload.sheetName || '').toString().trim();\n      var sheetToAppend = ensureSheetWithHeaders(ss, sheetName);\n      var row = normalizeRowToWidth(sheetName, payload.values);\n      var primaryKey = (row[0] || '').toString().trim();\n      if (!primaryKey) {\n        throw new Error(\n          'Primary key (Column A) is required to append a row to ' + sheetName\n        );\n      }\n      var dupRow = findRowByPrimaryKey(sheetToAppend, primaryKey, -1);\n      if (dupRow !== -1) {\n        throw new Error(\n          'Duplicate record blocked: \"' +\n            primaryKey +\n            '\" already exists in ' +\n            sheetName +\n            ' (Row ' +\n            dupRow +\n            ').'\n        );\n      }\n      sheetToAppend.appendRow(row);\n      SpreadsheetApp.flush();\n      return jsonResponse({\n        ok: true,\n        action: 'appendRow',\n        data: {\n          spreadsheetId: ss.getId(),\n          sheetName: sheetName,\n          recordId: primaryKey,\n          rowNumber: sheetToAppend.getLastRow(),\n          serverTimestamp: new Date().toISOString(),\n          apiVersion: API_VERSION,\n        },\n      });\n    }\n\n    if (action === 'appendRows') {\n      var operations = Array.isArray(payload.operations)\n        ? payload.operations\n        : [];\n      if (operations.length === 0) {\n        throw new Error('appendRows requires at least one operation.');\n      }\n      // Pre-validate all operations for duplicates before mutating any sheet\n      var preparedOps = [];\n      for (var opIdx = 0; opIdx < operations.length; opIdx++) {\n        var op = operations[opIdx];\n        var opSheetName = (op.sheetName || '').toString().trim();\n        var opSheet = ensureSheetWithHeaders(ss, opSheetName);\n        var opRows = Array.isArray(op.rows) ? op.rows : [];\n        var normalizedRows = [];\n        var seenKeys = {};\n\n        for (var rIdx = 0; rIdx < opRows.length; rIdx++) {\n          var normRow = normalizeRowToWidth(opSheetName, opRows[rIdx]);\n          var pk = (normRow[0] || '').toString().trim();\n          var pkUpper = pk.toUpperCase();\n          if (!pk) {\n            throw new Error(\n              'Primary key (Column A) is required in batch append for ' +\n                opSheetName\n            );\n          }\n          if (seenKeys[pkUpper]) {\n            throw new Error(\n              'Duplicate primary key \"' + pk + '\" in batch for ' + opSheetName\n            );\n          }\n          seenKeys[pkUpper] = true;\n          if (findRowByPrimaryKey(opSheet, pk, -1) !== -1) {\n            throw new Error(\n              'Duplicate record blocked: \"' +\n                pk +\n                '\" already exists in ' +\n                opSheetName +\n                '.'\n            );\n          }\n          normalizedRows.push(normRow);\n        }\n\n        preparedOps.push({\n          sheet: opSheet,\n          sheetName: opSheetName,\n          rows: normalizedRows,\n        });\n      }\n\n      for (var wIdx = 0; wIdx < preparedOps.length; wIdx++) {\n        var item = preparedOps[wIdx];\n        if (item.rows.length > 0) {\n          var startRow = item.sheet.getLastRow() + 1;\n          item.sheet\n            .getRange(\n              startRow,\n              1,\n              item.rows.length,\n              SHEET_HEADERS[item.sheetName].length\n            )\n            .setValues(item.rows);\n        }\n      }\n\n      SpreadsheetApp.flush();\n      return jsonResponse({\n        ok: true,\n        action: 'appendRows',\n        data: {\n          spreadsheetId: ss.getId(),\n          committedOperations: preparedOps.length,\n          serverTimestamp: new Date().toISOString(),\n          apiVersion: API_VERSION,\n        },\n      });\n    }\n\n    if (action === 'updateRow') {\n      var updSheetName = (payload.sheetName || '').toString().trim();\n      var updSheet = ss.getSheetByName(updSheetName);\n      if (!updSheet) {\n        throw new Error('Worksheet \"' + updSheetName + '\" does not exist.');\n      }\n      var updRowValues = normalizeRowToWidth(updSheetName, payload.values);\n      var updRecordId = (payload.recordId || updRowValues[0] || '')\n        .toString()\n        .trim();\n      if (!updRecordId) {\n        throw new Error('recordId is required to update a row.');\n      }\n      var targetRow = findRowByPrimaryKey(\n        updSheet,\n        updRecordId,\n        payload.rowNumber\n      );\n      if (targetRow === -1) {\n        throw new Error(\n          'Record \"' +\n            updRecordId +\n            '\" was not found in ' +\n            updSheetName +\n            '. Please click Sync Now to refresh latest rows.'\n        );\n      }\n      updSheet\n        .getRange(targetRow, 1, 1, updRowValues.length)\n        .setValues([updRowValues]);\n      SpreadsheetApp.flush();\n      return jsonResponse({\n        ok: true,\n        action: 'updateRow',\n        data: {\n          spreadsheetId: ss.getId(),\n          sheetName: updSheetName,\n          recordId: updRecordId,\n          rowNumber: targetRow,\n          serverTimestamp: new Date().toISOString(),\n          apiVersion: API_VERSION,\n        },\n      });\n    }\n\n    if (action === 'deleteRow') {\n      var delSheetName = (payload.sheetName || '').toString().trim();\n      var delSheet = ss.getSheetByName(delSheetName);\n      if (!delSheet) {\n        throw new Error('Worksheet \"' + delSheetName + '\" does not exist.');\n      }\n      var delRecordId = (payload.recordId || '').toString().trim();\n      if (!delRecordId) {\n        throw new Error('recordId is required to delete a row.');\n      }\n      var delRow = findRowByPrimaryKey(\n        delSheet,\n        delRecordId,\n        payload.rowNumber\n      );\n      if (delRow === -1) {\n        throw new Error(\n          'Record \"' +\n            delRecordId +\n            '\" was not found in ' +\n            delSheetName +\n            '. It may have already been deleted.'\n        );\n      }\n      delSheet.deleteRow(delRow);\n      SpreadsheetApp.flush();\n      return jsonResponse({\n        ok: true,\n        action: 'deleteRow',\n        data: {\n          spreadsheetId: ss.getId(),\n          sheetName: delSheetName,\n          recordId: delRecordId,\n          deletedRowNumber: delRow,\n          serverTimestamp: new Date().toISOString(),\n          apiVersion: API_VERSION,\n        },\n      });\n    }\n\n    return jsonResponse({\n      ok: false,\n      error: 'Unsupported POST action: ' + action,\n      apiVersion: API_VERSION,\n    });\n  } catch (err) {\n    return jsonResponse({\n      ok: false,\n      error: err && err.message ? err.message : String(err),\n      apiVersion: API_VERSION,\n    });\n  } finally {\n    if (lockAcquired) {\n      lock.releaseLock();\n    }\n  }\n}\n";
+var APPS_SCRIPT_CODE_GS = "/**\n * SiteTrack Pro — Google Apps Script Web App Database Bridge (Code.gs)\n * API Version: 3.1.0 (Clean ID-Referenced Schema + Safe Data-Preserving Migration & Blank Column Cleanup)\n *\n * Target Spreadsheet ID (preserved): 1HNmAdZe7POIzIm9mCUPxQJL7p9BoBZEO1hXq6PZNs5M\n *\n * Clean V3 8-Worksheet Schema (ID-referenced; legacy MainProjectCode / SubProjectCode retired):\n *   1. Sites             (A:E — 5 cols)  PK: SiteCode (Col A)\n *   2. ProjectTypes      (A:E — 5 cols)  PK: TypeCode (Col A)\n *   3. Projects          (A:K — 11 cols) PK: ProjectID (Col A)\n *   4. SubProjects       (A:H — 8 cols)  PK: SubProjectID (Col A) -> ProjectID\n *   5. Contractors       (A:G — 7 cols)  PK: ContractorCode (Col A)\n *   6. ContractsTCP      (A:U — 21 cols) PK: ContractID (Col A) -> ProjectID, SubProjectID\n *   7. ContractPayments  (A:V — 22 cols) PK: PaymentID (Col A) -> ContractID, ProjectID, SubProjectID\n *   8. UserAccounts      (A:K — 11 cols) PK: UserID (Col A)\n *\n * Zero-Data-Loss Guarantees:\n *   - All reads return actual Row 1 headers (bounded strictly by getLastColumn()) so the frontend parses by column name.\n *   - All writes (appendRow, appendRows, updateRow) align incoming records to the\n *     actual live Row 1 headers of each worksheet, preventing column shifts even on\n *     un-migrated populated sheets.\n *   - migrateSchema safely remaps every populated row by header name (ignoring spaces/hyphens),\n *     backfills any missing ProjectID/SubProjectID/ContractID/PaymentID values so zero rows are ever orphaned,\n *     drops retired legacy code columns (MainProjectCode, SubProjectCode), removes empty interior and trailing\n *     blank columns across all 8 sheets, and preserves all kept/renamed and custom data columns intact.\n *\n * Supported GET actions:\n *   - healthCheck     : Verifies spreadsheet ID, worksheets, server timestamp & API version\n *   - ping            : Backward-compatible alias of healthCheck\n *   - inspectAndLoad  : Returns verified metadata + all 8 worksheet tables (no auto-seeding)\n *   - verifyRecord    : Checks if a primary key exists in a worksheet (used for timeout commit checks)\n *\n * Supported POST actions (serialized via LockService + SpreadsheetApp.flush()):\n *   - initializeSchema: Creates missing tabs/headers (optional starter seed for empty lookup tabs)\n *   - migrateSchema   : Safely migrates populated tabs to V3 ID schema, backfills missing IDs, and deletes blank columns\n *   - appendRow       : Appends a validated row with header-name alignment & duplicate PK blocking\n *   - appendRows      : Atomically pre-validates and appends multiple rows across sheets\n *   - updateRow       : Updates an existing row verified by primary key with header-name alignment\n *   - deleteRow       : Deletes an existing row verified by primary key\n *\n * Deployment Instructions:\n *   1. Open your Google Sheet -> Extensions -> Apps Script.\n *   2. Paste this entire file into Code.gs and Save.\n *   3. Click Deploy -> Manage deployments -> Edit (pencil) -> Version: New version -> Deploy.\n *      (Or Deploy -> New deployment -> Web app -> Execute as: \"Me\" | Who has access: \"Anyone\".)\n *   4. Copy the Web App URL (https://script.google.com/macros/s/.../exec) into SiteTrack Pro.\n */\n\nvar API_VERSION = '3.1.0';\nvar DEFAULT_SPREADSHEET_ID = '1HNmAdZe7POIzIm9mCUPxQJL7p9BoBZEO1hXq6PZNs5M';\n\nvar REQUIRED_SHEETS = [\n  'Sites',\n  'ProjectTypes',\n  'Projects',\n  'SubProjects',\n  'Contractors',\n  'ContractsTCP',\n  'ContractPayments',\n  'UserAccounts',\n];\n\nvar SHEET_HEADERS = {\n  Sites: ['SiteCode', 'SiteName', 'Developer', 'Location', 'CreatedAt'],\n  ProjectTypes: ['TypeCode', 'TypeName', 'Description', 'Active', 'CreatedAt'],\n  Projects: [\n    'ProjectID',\n    'ProjectName',\n    'SiteCode',\n    'SiteName',\n    'Developer',\n    'TypeCode',\n    'TypeName',\n    'UnitIdentifier',\n    'Status',\n    'CreatedAt',\n    'UpdatedAt',\n  ],\n  SubProjects: [\n    'SubProjectID',\n    'ProjectID',\n    'SubProjectName',\n    'Status',\n    'Progress',\n    'TargetDate',\n    'Remarks',\n    'UpdatedAt',\n  ],\n  Contractors: [\n    'ContractorCode',\n    'ContractorName',\n    'Specialty',\n    'ContactPerson',\n    'ContactInfo',\n    'Active',\n    'CreatedAt',\n  ],\n  ContractsTCP: [\n    'ContractID',\n    'TCPID',\n    'ParentContractID',\n    'ProjectID',\n    'SubProjectID',\n    'SubProjectName',\n    'TCPType',\n    'TCPAmount',\n    'ContractorCode',\n    'ContractorName',\n    'ContractStatus',\n    'AwardDate',\n    'Remarks',\n    'DPPercent',\n    'ProgressBillingPercent',\n    'RetentionPercent',\n    'HasWithholdingTax',\n    'WithholdingTaxPercent',\n    'PaymentTermsNotes',\n    'BIRTaxBreakdownJSON',\n    'UpdatedAt',\n  ],\n  ContractPayments: [\n    'PaymentID',\n    'ContractID',\n    'ProjectID',\n    'SubProjectID',\n    'ContractorCode',\n    'ContractorName',\n    'BillingType',\n    'PaymentStatus',\n    'RFPNumber',\n    'RFPDate',\n    'RFPAmount',\n    'RFPPayee',\n    'RetentionDeducted',\n    'RFPRemarks',\n    'CVNumber',\n    'CVDate',\n    'ChequeAmount',\n    'WithheldAmount',\n    'ReceiptType',\n    'ReceiptNumber',\n    'ReceiptDate',\n    'UpdatedAt',\n  ],\n  UserAccounts: [\n    'UserID',\n    'FullName',\n    'Email',\n    'RoleTitle',\n    'Department',\n    'Phone',\n    'Status',\n    'BioNotes',\n    'PermissionsJSON',\n    'CreatedAt',\n    'UpdatedAt',\n  ],\n};\n\n// Columns explicitly retired in V3 (dropped cleanly during migrateSchema; all other columns persist)\nvar RETIRED_COLUMNS_BY_SHEET = {\n  Projects: ['mainprojectcode'],\n  SubProjects: ['mainprojectcode', 'subprojectcode'],\n  ContractsTCP: ['mainprojectcode', 'subprojectcode'],\n  ContractPayments: ['mainprojectcode', 'subprojectcode'],\n};\n\n// Header aliases (normalized alphanumeric lowercase -> canonical V3 header name) so renamed columns keep data\nvar HEADER_ALIASES = {\n  projectid: 'ProjectID',\n  projectname: 'ProjectName',\n  subprojectid: 'SubProjectID',\n  subprojectname: 'SubProjectName',\n  contractid: 'ContractID',\n  tcpid: 'TCPID',\n  parentcontractid: 'ParentContractID',\n  paymentid: 'PaymentID',\n  birtaxbreakdownjson: 'BIRTaxBreakdownJSON',\n  userid: 'UserID',\n  sitecode: 'SiteCode',\n  sitename: 'SiteName',\n  typecode: 'TypeCode',\n  typename: 'TypeName',\n  contractorcode: 'ContractorCode',\n  contractorname: 'ContractorName',\n};\n\nfunction normHeaderKey(raw) {\n  return String(raw || '')\n    .replace(/^\\uFEFF/, '')\n    .toLowerCase()\n    .replace(/[^a-z0-9]/g, '');\n}\n\nfunction jsonResponse(payload) {\n  return ContentService.createTextOutput(JSON.stringify(payload)).setMimeType(\n    ContentService.MimeType.JSON\n  );\n}\n\nfunction isValidSpreadsheetIdFormat(id) {\n  return /^[a-zA-Z0-9_-]{15,80}$/.test(id);\n}\n\nfunction getSpreadsheet(requestedId) {\n  var raw = (requestedId || '').toString().trim();\n  var id = raw || DEFAULT_SPREADSHEET_ID;\n\n  if (!isValidSpreadsheetIdFormat(id)) {\n    throw new Error(\n      'Invalid Spreadsheet ID format: \"' +\n        id +\n        '\". Expected a Google Sheets document ID.'\n    );\n  }\n\n  var ss = null;\n  try {\n    ss = SpreadsheetApp.openById(id);\n  } catch (err) {\n    var active = SpreadsheetApp.getActiveSpreadsheet();\n    if (active && active.getId() === id) {\n      ss = active;\n    } else {\n      throw new Error(\n        'Unable to open spreadsheet \"' +\n          id +\n          '\". Ensure the Apps Script owner has Editor access to this spreadsheet. Details: ' +\n          (err && err.message ? err.message : String(err))\n      );\n    }\n  }\n\n  if (!ss || ss.getId() !== id) {\n    throw new Error(\n      'Spreadsheet ID mismatch: requested \"' +\n        id +\n        '\" but opened \"' +\n        (ss ? ss.getId() : 'none') +\n        '\".'\n    );\n  }\n\n  return ss;\n}\n\nfunction normalizeCellValue(val) {\n  if (val === null || val === undefined) return '';\n  if (val instanceof Date) {\n    return Utilities.formatDate(\n      val,\n      Session.getScriptTimeZone() || 'UTC',\n      'yyyy-MM-dd'\n    );\n  }\n  if (typeof val === 'boolean') {\n    return val ? 'TRUE' : 'FALSE';\n  }\n  return String(val);\n}\n\nfunction buildHealthPayload(ss) {\n  var existingSheets = [];\n  var missingSheets = [];\n  for (var i = 0; i < REQUIRED_SHEETS.length; i++) {\n    var name = REQUIRED_SHEETS[i];\n    if (ss.getSheetByName(name)) {\n      existingSheets.push(name);\n    } else {\n      missingSheets.push(name);\n    }\n  }\n  var nowIso = new Date().toISOString();\n  return {\n    spreadsheetId: ss.getId(),\n    title: ss.getName(),\n    spreadsheetUrl: ss.getUrl(),\n    existingSheets: existingSheets,\n    missingSheets: missingSheets,\n    isSchemaReady: missingSheets.length === 0,\n    serverTimestamp: nowIso,\n    timestamp: nowIso,\n    apiVersion: API_VERSION,\n  };\n}\n\nfunction inspectSpreadsheetData(ss) {\n  var existingSheets = [];\n  var missingSheets = [];\n  var tables = {};\n\n  for (var i = 0; i < REQUIRED_SHEETS.length; i++) {\n    var name = REQUIRED_SHEETS[i];\n    var sheet = ss.getSheetByName(name);\n    if (!sheet) {\n      missingSheets.push(name);\n      tables[name] = [];\n      continue;\n    }\n    existingSheets.push(name);\n    var lastRow = sheet.getLastRow();\n    var lastCol = sheet.getLastColumn();\n    if (lastRow === 0 || lastCol === 0) {\n      tables[name] = [];\n    } else {\n      var rawValues = sheet.getRange(1, 1, lastRow, lastCol).getValues();\n      var normalized = [];\n      for (var r = 0; r < rawValues.length; r++) {\n        var rowOut = [];\n        for (var c = 0; c < rawValues[r].length; c++) {\n          rowOut.push(normalizeCellValue(rawValues[r][c]));\n        }\n        normalized.push(rowOut);\n      }\n      tables[name] = normalized;\n    }\n  }\n\n  var nowIso = new Date().toISOString();\n  return {\n    spreadsheetId: ss.getId(),\n    title: ss.getName(),\n    spreadsheetUrl: ss.getUrl(),\n    existingSheets: existingSheets,\n    missingSheets: missingSheets,\n    isSchemaReady: missingSheets.length === 0,\n    lastSyncedAt: nowIso,\n    serverTimestamp: nowIso,\n    apiVersion: API_VERSION,\n    tables: tables,\n  };\n}\n\nfunction ensureSheetWithHeaders(ss, sheetName) {\n  var headers = SHEET_HEADERS[sheetName];\n  if (!headers) {\n    throw new Error('Unknown worksheet: ' + sheetName);\n  }\n  var sheet = ss.getSheetByName(sheetName);\n  if (!sheet) {\n    sheet = ss.insertSheet(sheetName);\n  }\n  if (sheet.getLastRow() === 0) {\n    sheet.getRange(1, 1, 1, headers.length).setValues([headers]);\n    sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');\n    sheet.setFrozenRows(1);\n  }\n  return sheet;\n}\n\nfunction getLiveSheetHeaders(sheet, sheetName) {\n  var defaultHeaders = SHEET_HEADERS[sheetName] || [];\n  if (!sheet || sheet.getLastRow() === 0) {\n    return defaultHeaders.slice();\n  }\n  var colCount = Math.max(sheet.getLastColumn(), 1);\n  var raw = sheet.getRange(1, 1, 1, colCount).getValues()[0];\n  var cleaned = [];\n  for (var i = 0; i < raw.length; i++) {\n    cleaned.push(String(raw[i] || '').trim());\n  }\n  // Trim trailing empty header cells\n  while (cleaned.length > 0 && cleaned[cleaned.length - 1] === '') {\n    cleaned.pop();\n  }\n  return cleaned.length > 0 ? cleaned : defaultHeaders.slice();\n}\n\n/**\n * Converts either a record object ({ ColumnName: value }) or a positional values array\n * into a column-name map (normalized lowercase key -> value).\n */\nfunction buildIncomingRecordMap(sheetName, recordObj, valuesArr) {\n  var map = {};\n  var v3Headers = SHEET_HEADERS[sheetName];\n  if (!v3Headers) {\n    throw new Error('Unknown worksheet: ' + sheetName);\n  }\n\n  if (recordObj && typeof recordObj === 'object' && !Array.isArray(recordObj)) {\n    var keys = Object.keys(recordObj);\n    for (var k = 0; k < keys.length; k++) {\n      var key = keys[k];\n      var nk = normHeaderKey(key);\n      map[nk] = recordObj[key] !== undefined && recordObj[key] !== null ? recordObj[key] : '';\n      if (HEADER_ALIASES[nk]) {\n        map[normHeaderKey(HEADER_ALIASES[nk])] = map[nk];\n      }\n    }\n    return map;\n  }\n\n  if (Array.isArray(valuesArr)) {\n    for (var i = 0; i < v3Headers.length; i++) {\n      var hKey = normHeaderKey(v3Headers[i]);\n      map[hKey] =\n        i < valuesArr.length && valuesArr[i] !== undefined && valuesArr[i] !== null\n          ? valuesArr[i]\n          : '';\n    }\n    return map;\n  }\n\n  throw new Error('Row payload must provide either a record object or a values array.');\n}\n\n/**\n * Aligns an incoming record to the ACTUAL live Row 1 headers of the target worksheet.\n * If existingRowValues is supplied (on updateRow), any extra/legacy columns not present\n * in the incoming V3 payload retain their existing cell value rather than being blanked.\n */\nfunction buildAlignedRowForSheet(sheet, sheetName, recordObj, valuesArr, existingRowValues) {\n  var liveHeaders = getLiveSheetHeaders(sheet, sheetName);\n  var incomingMap = buildIncomingRecordMap(sheetName, recordObj, valuesArr);\n  var out = [];\n\n  for (var i = 0; i < liveHeaders.length; i++) {\n    var headerName = liveHeaders[i];\n    var nk = normHeaderKey(headerName);\n    var canonical = HEADER_ALIASES[nk] ? normHeaderKey(HEADER_ALIASES[nk]) : nk;\n\n    if (Object.prototype.hasOwnProperty.call(incomingMap, nk)) {\n      out.push(incomingMap[nk]);\n    } else if (Object.prototype.hasOwnProperty.call(incomingMap, canonical)) {\n      out.push(incomingMap[canonical]);\n    } else if (\n      existingRowValues &&\n      i < existingRowValues.length &&\n      existingRowValues[i] !== undefined &&\n      existingRowValues[i] !== null\n    ) {\n      // Preserve untouched custom or legacy columns on update\n      out.push(existingRowValues[i]);\n    } else if (nk === 'mainprojectcode') {\n      // Safe fallback for un-migrated sheets during append\n      out.push(incomingMap['projectid'] || '');\n    } else if (nk === 'subprojectcode') {\n      out.push(incomingMap['subprojectid'] || '');\n    } else {\n      out.push('');\n    }\n  }\n\n  return {\n    row: out,\n    width: liveHeaders.length,\n    liveHeaders: liveHeaders,\n  };\n}\n\nfunction ensureSheetColumnCapacity(sheet, requiredCols) {\n  var maxCols = sheet.getMaxColumns();\n  if (maxCols < requiredCols) {\n    sheet.insertColumnsAfter(maxCols, requiredCols - maxCols);\n  }\n}\n\nfunction trimTrailingBlankColumns(sheet, keepCols) {\n  var safeKeep = Math.max(1, keepCols);\n  var maxCols = sheet.getMaxColumns();\n  if (maxCols <= safeKeep) return 0;\n  try {\n    if (sheet.getFrozenColumns && sheet.getFrozenColumns() > safeKeep) {\n      sheet.setFrozenColumns(0);\n    }\n    sheet.deleteColumns(safeKeep + 1, maxCols - safeKeep);\n    return maxCols - safeKeep;\n  } catch (err) {\n    return 0;\n  }\n}\n\nfunction findPrimaryKeyColumnIndex(sheet, sheetName) {\n  var expectedPk = normHeaderKey(SHEET_HEADERS[sheetName][0]);\n  var liveHeaders = getLiveSheetHeaders(sheet, sheetName);\n  for (var i = 0; i < liveHeaders.length; i++) {\n    var nk = normHeaderKey(liveHeaders[i]);\n    var canonical = HEADER_ALIASES[nk] ? normHeaderKey(HEADER_ALIASES[nk]) : nk;\n    if (nk === expectedPk || canonical === expectedPk) {\n      return i + 1; // 1-based column index\n    }\n  }\n  // Safe fallback for legacy un-migrated tabs where MainProjectCode / SubProjectCode was Col A\n  if (sheetName === 'Projects') {\n    for (var j = 0; j < liveHeaders.length; j++) {\n      if (normHeaderKey(liveHeaders[j]) === 'mainprojectcode') return j + 1;\n    }\n  }\n  if (sheetName === 'SubProjects') {\n    for (var k = 0; k < liveHeaders.length; k++) {\n      if (normHeaderKey(liveHeaders[k]) === 'subprojectcode') return k + 1;\n    }\n  }\n  return 1;\n}\n\nfunction findRowByPrimaryKey(sheet, sheetName, recordId, fallbackRowNumber) {\n  var targetKey = (recordId || '').toString().trim().toUpperCase();\n  var lastRow = sheet.getLastRow();\n  var pkCol = findPrimaryKeyColumnIndex(sheet, sheetName);\n\n  if (lastRow >= 2 && targetKey) {\n    var keyCol = sheet.getRange(2, pkCol, lastRow - 1, 1).getValues();\n    for (var i = 0; i < keyCol.length; i++) {\n      var cellKey = (keyCol[i][0] || '').toString().trim().toUpperCase();\n      if (cellKey === targetKey) {\n        return i + 2;\n      }\n    }\n  }\n  if (\n    typeof fallbackRowNumber === 'number' &&\n    fallbackRowNumber >= 2 &&\n    fallbackRowNumber <= lastRow\n  ) {\n    var existingKey = (sheet.getRange(fallbackRowNumber, pkCol).getValue() || '')\n      .toString()\n      .trim()\n      .toUpperCase();\n    if (!targetKey || existingKey === targetKey) {\n      return fallbackRowNumber;\n    }\n  }\n  return -1;\n}\n\n/**\n * Safely migrates all 8 worksheets to the clean V3 ID-referenced schema while preserving\n * 100% of existing populated row data, backfilling any missing primary/foreign IDs,\n * preserving custom data columns, and deleting all empty interior & trailing blank columns.\n */\nfunction migrateAllSheetsToV3(ss) {\n  var projectCodeToId = {};\n  var projectNameToId = {};\n  var projectRowIndexToId = {};\n  var subProjectCodeToId = {};\n  var subProjectNameToId = {};\n  var subProjectIdToProjectId = {};\n  var subProjectRowIndexToId = {};\n  var contractIdToProjectId = {};\n  var contractIdToSubProjectId = {};\n  var contractRowIndexToId = {};\n\n  function readRawSheet(name) {\n    var sh = ss.getSheetByName(name);\n    if (!sh || sh.getLastRow() === 0 || sh.getLastColumn() === 0) {\n      return { headers: [], rows: [] };\n    }\n    var lastRow = sh.getLastRow();\n    var lastCol = sh.getLastColumn();\n    var values = sh.getRange(1, 1, lastRow, lastCol).getValues();\n    var headers = values[0].map(function (h) {\n      return String(h || '').trim();\n    });\n    return {\n      headers: headers,\n      rows: values.slice(1),\n    };\n  }\n\n  function findColIdx(headers, candidates) {\n    for (var c = 0; c < candidates.length; c++) {\n      var want = normHeaderKey(candidates[c]);\n      for (var i = 0; i < headers.length; i++) {\n        var nk = normHeaderKey(headers[i]);\n        var canonical = HEADER_ALIASES[nk] ? normHeaderKey(HEADER_ALIASES[nk]) : nk;\n        if (nk === want || canonical === want) return i;\n      }\n    }\n    return -1;\n  }\n\n  function rowHasAnyValue(row) {\n    for (var i = 0; i < row.length; i++) {\n      if (row[i] !== '' && row[i] !== null && row[i] !== undefined) {\n        if (typeof row[i] === 'string' && row[i].trim() === '') continue;\n        return true;\n      }\n    }\n    return false;\n  }\n\n  function extractMaxPrefixNumber(rows, colIdx, prefix) {\n    var maxNum = 0;\n    if (colIdx < 0) return 0;\n    var re = new RegExp('^' + prefix + '-(\\\\d+)$', 'i');\n    for (var i = 0; i < rows.length; i++) {\n      var m = String(rows[i][colIdx] || '').trim().match(re);\n      if (m) {\n        var n = parseInt(m[1], 10);\n        if (!isNaN(n) && n > maxNum) maxNum = n;\n      }\n    }\n    return maxNum;\n  }\n\n  function formatSeqId(prefix, num) {\n    var s = String(num);\n    while (s.length < 4) s = '0' + s;\n    return prefix + '-' + s;\n  }\n\n  // Pass 1: Build lookup maps across populated sheets & pre-assign IDs for any populated rows missing a PK\n  var rawProjects = readRawSheet('Projects');\n  var pIdIdx = findColIdx(rawProjects.headers, ['ProjectID']);\n  var pCodeIdx = findColIdx(rawProjects.headers, ['MainProjectCode', 'ProjectCode']);\n  var pNameIdx = findColIdx(rawProjects.headers, ['ProjectName']);\n  var nextPrjNum = extractMaxPrefixNumber(rawProjects.rows, pIdIdx, 'PRJ') + 1;\n\n  for (var pi = 0; pi < rawProjects.rows.length; pi++) {\n    if (!rowHasAnyValue(rawProjects.rows[pi])) continue;\n    var pid = pIdIdx >= 0 ? String(rawProjects.rows[pi][pIdIdx] || '').trim() : '';\n    var pcode = pCodeIdx >= 0 ? String(rawProjects.rows[pi][pCodeIdx] || '').trim().toUpperCase() : '';\n    var pname = pNameIdx >= 0 ? String(rawProjects.rows[pi][pNameIdx] || '').trim().toLowerCase() : '';\n    if (!pid) {\n      pid = formatSeqId('PRJ', nextPrjNum++);\n    }\n    projectRowIndexToId[pi] = pid;\n    if (pcode) projectCodeToId[pcode] = pid;\n    if (pname && !projectNameToId[pname]) projectNameToId[pname] = pid;\n  }\n\n  var rawSub = readRawSheet('SubProjects');\n  var spIdIdx = findColIdx(rawSub.headers, ['SubProjectID']);\n  var spProjIdIdx = findColIdx(rawSub.headers, ['ProjectID']);\n  var spMainCodeIdx = findColIdx(rawSub.headers, ['MainProjectCode', 'ProjectCode']);\n  var spCodeIdx = findColIdx(rawSub.headers, ['SubProjectCode']);\n  var spNameIdx = findColIdx(rawSub.headers, ['SubProjectName']);\n  var nextSubNum = extractMaxPrefixNumber(rawSub.rows, spIdIdx, 'SUB') + 1;\n\n  for (var si = 0; si < rawSub.rows.length; si++) {\n    if (!rowHasAnyValue(rawSub.rows[si])) continue;\n    var spid = spIdIdx >= 0 ? String(rawSub.rows[si][spIdIdx] || '').trim() : '';\n    var spPid = spProjIdIdx >= 0 ? String(rawSub.rows[si][spProjIdIdx] || '').trim() : '';\n    var spMCode = spMainCodeIdx >= 0 ? String(rawSub.rows[si][spMainCodeIdx] || '').trim().toUpperCase() : '';\n    var spCode = spCodeIdx >= 0 ? String(rawSub.rows[si][spCodeIdx] || '').trim().toUpperCase() : '';\n    var spName = spNameIdx >= 0 ? String(rawSub.rows[si][spNameIdx] || '').trim().toLowerCase() : '';\n    if (!spid) {\n      spid = formatSeqId('SUB', nextSubNum++);\n    }\n    subProjectRowIndexToId[si] = spid;\n    if (!spPid && spMCode && projectCodeToId[spMCode]) {\n      spPid = projectCodeToId[spMCode];\n    }\n    if (spid && spPid) {\n      subProjectIdToProjectId[spid.toUpperCase()] = spPid;\n    }\n    if (spid && spCode) {\n      subProjectCodeToId[spCode] = spid;\n    }\n    if (spid && spName && !subProjectNameToId[spName]) {\n      subProjectNameToId[spName] = spid;\n    }\n  }\n\n  var rawContracts = readRawSheet('ContractsTCP');\n  var cIdIdx = findColIdx(rawContracts.headers, ['ContractID']);\n  var cProjIdIdx = findColIdx(rawContracts.headers, ['ProjectID']);\n  var cSubIdIdx = findColIdx(rawContracts.headers, ['SubProjectID']);\n  var cMainCodeIdx = findColIdx(rawContracts.headers, ['MainProjectCode', 'ProjectCode']);\n  var cSubCodeIdx = findColIdx(rawContracts.headers, ['SubProjectCode']);\n  var cSubNameIdx = findColIdx(rawContracts.headers, ['SubProjectName']);\n  var nextConNum = extractMaxPrefixNumber(rawContracts.rows, cIdIdx, 'CON') + 1;\n\n  for (var ci = 0; ci < rawContracts.rows.length; ci++) {\n    if (!rowHasAnyValue(rawContracts.rows[ci])) continue;\n    var cid = cIdIdx >= 0 ? String(rawContracts.rows[ci][cIdIdx] || '').trim() : '';\n    if (!cid) {\n      cid = formatSeqId('CON', nextConNum++);\n    }\n    contractRowIndexToId[ci] = cid;\n\n    var cSubId = cSubIdIdx >= 0 ? String(rawContracts.rows[ci][cSubIdIdx] || '').trim() : '';\n    var cSubCode = cSubCodeIdx >= 0 ? String(rawContracts.rows[ci][cSubCodeIdx] || '').trim().toUpperCase() : '';\n    var cSubName = cSubNameIdx >= 0 ? String(rawContracts.rows[ci][cSubNameIdx] || '').trim().toLowerCase() : '';\n    if (!cSubId && cSubCode && subProjectCodeToId[cSubCode]) {\n      cSubId = subProjectCodeToId[cSubCode];\n    }\n    if (!cSubId && cSubName && subProjectNameToId[cSubName]) {\n      cSubId = subProjectNameToId[cSubName];\n    }\n    var cPid = cProjIdIdx >= 0 ? String(rawContracts.rows[ci][cProjIdIdx] || '').trim() : '';\n    var cMCode = cMainCodeIdx >= 0 ? String(rawContracts.rows[ci][cMainCodeIdx] || '').trim().toUpperCase() : '';\n    if (!cPid && cSubId && subProjectIdToProjectId[cSubId.toUpperCase()]) {\n      cPid = subProjectIdToProjectId[cSubId.toUpperCase()];\n    }\n    if (!cPid && cMCode && projectCodeToId[cMCode]) {\n      cPid = projectCodeToId[cMCode];\n    }\n    if (cid) {\n      if (cPid) contractIdToProjectId[cid.toUpperCase()] = cPid;\n      if (cSubId) contractIdToSubProjectId[cid.toUpperCase()] = cSubId;\n    }\n  }\n\n  var rawPayments = readRawSheet('ContractPayments');\n  var payIdIdx = findColIdx(rawPayments.headers, ['PaymentID']);\n  var nextPayNum = extractMaxPrefixNumber(rawPayments.rows, payIdIdx, 'PAY') + 1;\n\n  // Pass 2: Migrate each of the 8 worksheets safely & delete all empty blank columns\n  var summary = [];\n\n  for (var sIdx = 0; sIdx < REQUIRED_SHEETS.length; sIdx++) {\n    var sheetName = REQUIRED_SHEETS[sIdx];\n    var targetBaseHeaders = SHEET_HEADERS[sheetName];\n    var retiredList = RETIRED_COLUMNS_BY_SHEET[sheetName] || [];\n    var sheet = ss.getSheetByName(sheetName);\n\n    if (!sheet) {\n      sheet = ss.insertSheet(sheetName);\n      ensureSheetColumnCapacity(sheet, targetBaseHeaders.length);\n      sheet.getRange(1, 1, 1, targetBaseHeaders.length).setValues([targetBaseHeaders]);\n      sheet.getRange(1, 1, 1, targetBaseHeaders.length).setFontWeight('bold');\n      sheet.setFrozenRows(1);\n      var createdTrimmed = trimTrailingBlankColumns(sheet, targetBaseHeaders.length);\n      summary.push({\n        sheetName: sheetName,\n        rowsPreserved: 0,\n        removedColumns: [],\n        addedColumns: targetBaseHeaders.slice(),\n        preservedCustomColumns: [],\n        deletedBlankColumns: createdTrimmed,\n        backfilledIdsCount: 0,\n        status: 'CREATED',\n      });\n      continue;\n    }\n\n    var lastRow = sheet.getLastRow();\n    var lastCol = sheet.getLastColumn();\n    if (lastRow === 0 || lastCol === 0) {\n      ensureSheetColumnCapacity(sheet, targetBaseHeaders.length);\n      sheet.getRange(1, 1, 1, targetBaseHeaders.length).setValues([targetBaseHeaders]);\n      sheet.getRange(1, 1, 1, targetBaseHeaders.length).setFontWeight('bold');\n      sheet.setFrozenRows(1);\n      var emptyTrimmed = trimTrailingBlankColumns(sheet, targetBaseHeaders.length);\n      summary.push({\n        sheetName: sheetName,\n        rowsPreserved: 0,\n        removedColumns: [],\n        addedColumns: targetBaseHeaders.slice(),\n        preservedCustomColumns: [],\n        deletedBlankColumns: emptyTrimmed,\n        backfilledIdsCount: 0,\n        status: 'CREATED',\n      });\n      continue;\n    }\n\n    var rawMatrix = sheet.getRange(1, 1, lastRow, lastCol).getValues();\n    var rawHeaders = rawMatrix[0].map(function (h) {\n      return String(h || '').trim();\n    });\n\n    var oldHeaderIdx = {};\n    var targetNormSet = {};\n    for (var th = 0; th < targetBaseHeaders.length; th++) {\n      targetNormSet[normHeaderKey(targetBaseHeaders[th])] = true;\n    }\n\n    var removedColumns = [];\n    var preservedCustomColumns = [];\n    var customSourceIndices = [];\n    var interiorBlankColsDropped = 0;\n    var recoveredUnnamedCount = 0;\n\n    for (var oc = 0; oc < rawHeaders.length; oc++) {\n      var origLabel = rawHeaders[oc];\n      var nk = normHeaderKey(origLabel);\n      if (!nk) {\n        // Check if this blank-header column actually holds any data in rows 2+\n        var colHasData = false;\n        for (var dr = 1; dr < rawMatrix.length; dr++) {\n          var cellV = rawMatrix[dr][oc];\n          if (\n            cellV !== '' &&\n            cellV !== null &&\n            cellV !== undefined &&\n            !(typeof cellV === 'string' && cellV.trim() === '')\n          ) {\n            colHasData = true;\n            break;\n          }\n        }\n        if (colHasData) {\n          recoveredUnnamedCount++;\n          preservedCustomColumns.push('RecoveredCol_' + recoveredUnnamedCount);\n          customSourceIndices.push(oc);\n        } else {\n          interiorBlankColsDropped++;\n        }\n        continue;\n      }\n\n      var canonicalName = HEADER_ALIASES[nk] || origLabel;\n      var canonicalNorm = normHeaderKey(canonicalName);\n\n      if (oldHeaderIdx[nk] === undefined) {\n        oldHeaderIdx[nk] = oc;\n      }\n      if (oldHeaderIdx[canonicalNorm] === undefined) {\n        oldHeaderIdx[canonicalNorm] = oc;\n      }\n\n      if (retiredList.indexOf(nk) !== -1) {\n        removedColumns.push(origLabel);\n      } else if (!targetNormSet[canonicalNorm]) {\n        preservedCustomColumns.push(origLabel);\n        customSourceIndices.push(oc);\n      }\n    }\n\n    var finalHeaders = targetBaseHeaders.concat(preservedCustomColumns);\n    var addedColumns = [];\n    for (var a = 0; a < targetBaseHeaders.length; a++) {\n      var tNorm = normHeaderKey(targetBaseHeaders[a]);\n      if (oldHeaderIdx[tNorm] === undefined) {\n        addedColumns.push(targetBaseHeaders[a]);\n      }\n    }\n\n    // Check if any populated row needs ID backfill even if headers look current\n    var needsRowBackfill = false;\n    var pkNorm = normHeaderKey(targetBaseHeaders[0]);\n    var livePkIdx = oldHeaderIdx[pkNorm];\n    if (\n      sheetName === 'Projects' ||\n      sheetName === 'SubProjects' ||\n      sheetName === 'ContractsTCP' ||\n      sheetName === 'ContractPayments'\n    ) {\n      var liveProjIdIdx = oldHeaderIdx['projectid'];\n      for (var br = 1; br < rawMatrix.length; br++) {\n        if (!rowHasAnyValue(rawMatrix[br])) continue;\n        if (livePkIdx === undefined || String(rawMatrix[br][livePkIdx] || '').trim() === '') {\n          needsRowBackfill = true;\n          break;\n        }\n        if (\n          liveProjIdIdx !== undefined &&\n          String(rawMatrix[br][liveProjIdIdx] || '').trim() === ''\n        ) {\n          needsRowBackfill = true;\n          break;\n        }\n      }\n    }\n\n    var alreadyExact =\n      removedColumns.length === 0 &&\n      addedColumns.length === 0 &&\n      interiorBlankColsDropped === 0 &&\n      !needsRowBackfill &&\n      rawHeaders.length === finalHeaders.length;\n    if (alreadyExact) {\n      for (var eq = 0; eq < finalHeaders.length; eq++) {\n        if (normHeaderKey(rawHeaders[eq]) !== normHeaderKey(finalHeaders[eq])) {\n          alreadyExact = false;\n          break;\n        }\n      }\n    }\n\n    if (alreadyExact) {\n      sheet.getRange(1, 1, 1, finalHeaders.length).setValues([finalHeaders]);\n      sheet.getRange(1, 1, 1, finalHeaders.length).setFontWeight('bold');\n      sheet.setFrozenRows(1);\n      // ALWAYS trim unused trailing blank columns even on ALREADY_CURRENT sheets\n      var trimmedCurrent = trimTrailingBlankColumns(sheet, finalHeaders.length);\n      summary.push({\n        sheetName: sheetName,\n        rowsPreserved: Math.max(0, lastRow - 1),\n        removedColumns: [],\n        addedColumns: [],\n        preservedCustomColumns: preservedCustomColumns,\n        deletedBlankColumns: trimmedCurrent,\n        backfilledIdsCount: 0,\n        status: trimmedCurrent > 0 ? 'MIGRATED' : 'ALREADY_CURRENT',\n      });\n      continue;\n    }\n\n    // Remap every populated data row by header name (preserving native cell types)\n    var remappedMatrix = [finalHeaders];\n    var dataRowsCount = 0;\n    var backfilledIdsCount = 0;\n\n    for (var r = 1; r < rawMatrix.length; r++) {\n      var srcRow = rawMatrix[r];\n      if (!rowHasAnyValue(srcRow)) continue;\n      dataRowsCount++;\n      var dataIdx = r - 1;\n\n      var newRow = [];\n      for (var col = 0; col < targetBaseHeaders.length; col++) {\n        var colName = targetBaseHeaders[col];\n        var colNorm = normHeaderKey(colName);\n        var srcIdx = oldHeaderIdx[colNorm];\n        var val = srcIdx !== undefined ? srcRow[srcIdx] : '';\n\n        var isEmptyVal =\n          val === '' ||\n          val === null ||\n          val === undefined ||\n          (typeof val === 'string' && val.trim() === '');\n\n        // Backfill missing primary keys & foreign IDs so zero populated rows are ever orphaned\n        if (isEmptyVal && colNorm === 'projectid') {\n          if (sheetName === 'Projects' && projectRowIndexToId[dataIdx]) {\n            val = projectRowIndexToId[dataIdx];\n            backfilledIdsCount++;\n          } else if (sheetName === 'SubProjects') {\n            var oldMCodeIdx = oldHeaderIdx['mainprojectcode'];\n            var oldMCode =\n              oldMCodeIdx !== undefined\n                ? String(srcRow[oldMCodeIdx] || '').trim().toUpperCase()\n                : '';\n            if (oldMCode && projectCodeToId[oldMCode]) {\n              val = projectCodeToId[oldMCode];\n              backfilledIdsCount++;\n            }\n          } else if (sheetName === 'ContractsTCP') {\n            var cSpIdx = oldHeaderIdx['subprojectid'];\n            var cSpId =\n              cSpIdx !== undefined\n                ? String(srcRow[cSpIdx] || '').trim().toUpperCase()\n                : '';\n            var cOldMCodeIdx = oldHeaderIdx['mainprojectcode'];\n            var cOldMCode =\n              cOldMCodeIdx !== undefined\n                ? String(srcRow[cOldMCodeIdx] || '').trim().toUpperCase()\n                : '';\n            if (cSpId && subProjectIdToProjectId[cSpId]) {\n              val = subProjectIdToProjectId[cSpId];\n              backfilledIdsCount++;\n            } else if (cOldMCode && projectCodeToId[cOldMCode]) {\n              val = projectCodeToId[cOldMCode];\n              backfilledIdsCount++;\n            }\n          } else if (sheetName === 'ContractPayments') {\n            var pConIdx = oldHeaderIdx['contractid'];\n            var pConId =\n              pConIdx !== undefined\n                ? String(srcRow[pConIdx] || '').trim().toUpperCase()\n                : '';\n            var pSpIdx = oldHeaderIdx['subprojectid'];\n            var pSpId =\n              pSpIdx !== undefined\n                ? String(srcRow[pSpIdx] || '').trim().toUpperCase()\n                : '';\n            var pOldMCodeIdx = oldHeaderIdx['mainprojectcode'];\n            var pOldMCode =\n              pOldMCodeIdx !== undefined\n                ? String(srcRow[pOldMCodeIdx] || '').trim().toUpperCase()\n                : '';\n            if (pConId && contractIdToProjectId[pConId]) {\n              val = contractIdToProjectId[pConId];\n              backfilledIdsCount++;\n            } else if (pSpId && subProjectIdToProjectId[pSpId]) {\n              val = subProjectIdToProjectId[pSpId];\n              backfilledIdsCount++;\n            } else if (pOldMCode && projectCodeToId[pOldMCode]) {\n              val = projectCodeToId[pOldMCode];\n              backfilledIdsCount++;\n            }\n          }\n        }\n\n        if (isEmptyVal && colNorm === 'subprojectid') {\n          if (sheetName === 'SubProjects' && subProjectRowIndexToId[dataIdx]) {\n            val = subProjectRowIndexToId[dataIdx];\n            backfilledIdsCount++;\n          } else {\n            var oldSpCodeIdx = oldHeaderIdx['subprojectcode'];\n            var oldSpCode =\n              oldSpCodeIdx !== undefined\n                ? String(srcRow[oldSpCodeIdx] || '').trim().toUpperCase()\n                : '';\n            var oldSpNameIdx = oldHeaderIdx['subprojectname'];\n            var oldSpName =\n              oldSpNameIdx !== undefined\n                ? String(srcRow[oldSpNameIdx] || '').trim().toLowerCase()\n                : '';\n            if (oldSpCode && subProjectCodeToId[oldSpCode]) {\n              val = subProjectCodeToId[oldSpCode];\n              backfilledIdsCount++;\n            } else if (oldSpName && subProjectNameToId[oldSpName]) {\n              val = subProjectNameToId[oldSpName];\n              backfilledIdsCount++;\n            } else if (sheetName === 'ContractPayments') {\n              var payConIdx = oldHeaderIdx['contractid'];\n              var payConId =\n                payConIdx !== undefined\n                  ? String(srcRow[payConIdx] || '').trim().toUpperCase()\n                  : '';\n              if (payConId && contractIdToSubProjectId[payConId]) {\n                val = contractIdToSubProjectId[payConId];\n                backfilledIdsCount++;\n              }\n            }\n          }\n        }\n\n        if (isEmptyVal && colNorm === 'contractid' && sheetName === 'ContractsTCP') {\n          if (contractRowIndexToId[dataIdx]) {\n            val = contractRowIndexToId[dataIdx];\n            backfilledIdsCount++;\n          }\n        }\n\n        if (isEmptyVal && colNorm === 'paymentid' && sheetName === 'ContractPayments') {\n          val = formatSeqId('PAY', nextPayNum++);\n          backfilledIdsCount++;\n        }\n\n        // Projects fallback: if ProjectName was empty, preserve SiteName + UnitIdentifier gracefully\n        if (\n          sheetName === 'Projects' &&\n          colNorm === 'projectname' &&\n          isEmptyVal\n        ) {\n          var uIdx = oldHeaderIdx['unitidentifier'];\n          var sIdxCol = oldHeaderIdx['sitename'];\n          var fallbackName =\n            (sIdxCol !== undefined ? String(srcRow[sIdxCol] || '').trim() : '') +\n            (uIdx !== undefined && String(srcRow[uIdx] || '').trim()\n              ? ' — ' + String(srcRow[uIdx] || '').trim()\n              : '');\n          val = fallbackName || '';\n        }\n\n        newRow.push(val !== undefined && val !== null ? val : '');\n      }\n\n      // Append any preserved custom columns verbatim\n      for (var cust = 0; cust < customSourceIndices.length; cust++) {\n        var cVal = srcRow[customSourceIndices[cust]];\n        newRow.push(cVal !== undefined && cVal !== null ? cVal : '');\n      }\n\n      remappedMatrix.push(newRow);\n    }\n\n    // Rewrite sheet cleanly in one batch, guaranteeing sufficient column capacity first\n    ensureSheetColumnCapacity(sheet, finalHeaders.length);\n    sheet.clearContents();\n    sheet\n      .getRange(1, 1, remappedMatrix.length, finalHeaders.length)\n      .setValues(remappedMatrix);\n    sheet.getRange(1, 1, 1, finalHeaders.length).setFontWeight('bold');\n    sheet.setFrozenRows(1);\n\n    // Delete ALL unused trailing blank columns\n    var trailingTrimmed = trimTrailingBlankColumns(sheet, finalHeaders.length);\n\n    summary.push({\n      sheetName: sheetName,\n      rowsPreserved: dataRowsCount,\n      removedColumns: removedColumns,\n      addedColumns: addedColumns,\n      preservedCustomColumns: preservedCustomColumns,\n      deletedBlankColumns: interiorBlankColsDropped + trailingTrimmed,\n      backfilledIdsCount: backfilledIdsCount,\n      status: 'MIGRATED',\n    });\n  }\n\n  SpreadsheetApp.flush();\n  return summary;\n}\n\nfunction doGet(e) {\n  try {\n    var params = (e && e.parameter) || {};\n    var action = (params.action || 'inspectAndLoad').toString().trim();\n    var spreadsheetId = (params.spreadsheetId || '').toString().trim();\n    var ss = getSpreadsheet(spreadsheetId);\n\n    if (action === 'healthCheck' || action === 'ping') {\n      return jsonResponse({\n        ok: true,\n        action: action,\n        data: buildHealthPayload(ss),\n      });\n    }\n\n    if (action === 'verifyRecord') {\n      var vSheetName = (params.sheetName || '').toString().trim();\n      var vRecordId = (params.recordId || '').toString().trim();\n      if (!SHEET_HEADERS[vSheetName]) {\n        throw new Error('Unknown worksheet: ' + vSheetName);\n      }\n      if (!vRecordId) {\n        throw new Error('recordId is required for verifyRecord.');\n      }\n      var vSheet = ss.getSheetByName(vSheetName);\n      var foundRow = vSheet\n        ? findRowByPrimaryKey(vSheet, vSheetName, vRecordId, -1)\n        : -1;\n      return jsonResponse({\n        ok: true,\n        action: 'verifyRecord',\n        data: {\n          spreadsheetId: ss.getId(),\n          sheetName: vSheetName,\n          recordId: vRecordId,\n          exists: foundRow !== -1,\n          rowNumber: foundRow,\n          serverTimestamp: new Date().toISOString(),\n          apiVersion: API_VERSION,\n        },\n      });\n    }\n\n    if (action === 'inspectAndLoad') {\n      return jsonResponse({\n        ok: true,\n        action: 'inspectAndLoad',\n        data: inspectSpreadsheetData(ss),\n      });\n    }\n\n    return jsonResponse({\n      ok: false,\n      error: 'Unsupported GET action: ' + action,\n      apiVersion: API_VERSION,\n    });\n  } catch (err) {\n    return jsonResponse({\n      ok: false,\n      error: err && err.message ? err.message : String(err),\n      apiVersion: API_VERSION,\n    });\n  }\n}\n\nfunction doPost(e) {\n  var lock = LockService.getScriptLock();\n  var lockAcquired = false;\n\n  try {\n    lock.waitLock(25000);\n    lockAcquired = true;\n\n    var rawBody =\n      e && e.postData && e.postData.contents ? e.postData.contents : '{}';\n    var payload;\n    try {\n      payload = JSON.parse(rawBody);\n    } catch (parseErr) {\n      throw new Error('Invalid JSON request payload.');\n    }\n\n    var action = (payload.action || '').toString().trim();\n    var ss = getSpreadsheet(payload.spreadsheetId);\n\n    if (action === 'initializeSchema') {\n      var seedData = payload.seedData || null;\n      for (var i = 0; i < REQUIRED_SHEETS.length; i++) {\n        var tabName = REQUIRED_SHEETS[i];\n        var sheet = ensureSheetWithHeaders(ss, tabName);\n        if (\n          seedData &&\n          Array.isArray(seedData[tabName]) &&\n          seedData[tabName].length > 0 &&\n          sheet.getLastRow() <= 1\n        ) {\n          var liveWidth = getLiveSheetHeaders(sheet, tabName).length;\n          ensureSheetColumnCapacity(sheet, liveWidth);\n          var normalizedSeed = seedData[tabName].map(function (row) {\n            return buildAlignedRowForSheet(sheet, tabName, null, row, null).row;\n          });\n          sheet\n            .getRange(2, 1, normalizedSeed.length, liveWidth)\n            .setValues(normalizedSeed);\n        }\n      }\n      SpreadsheetApp.flush();\n      return jsonResponse({\n        ok: true,\n        action: 'initializeSchema',\n        data: inspectSpreadsheetData(ss),\n      });\n    }\n\n    if (action === 'migrateSchema') {\n      var migrationSummary = migrateAllSheetsToV3(ss);\n      var refreshed = inspectSpreadsheetData(ss);\n      refreshed.migrationSummary = migrationSummary;\n      return jsonResponse({\n        ok: true,\n        action: 'migrateSchema',\n        data: refreshed,\n      });\n    }\n\n    if (action === 'appendRow') {\n      var sheetName = (payload.sheetName || '').toString().trim();\n      var sheetToAppend = ensureSheetWithHeaders(ss, sheetName);\n      var alignedAppend = buildAlignedRowForSheet(\n        sheetToAppend,\n        sheetName,\n        payload.record || null,\n        payload.values || null,\n        null\n      );\n      var pkColIdx = findPrimaryKeyColumnIndex(sheetToAppend, sheetName) - 1;\n      var primaryKey = String(\n        alignedAppend.row[pkColIdx] || payload.recordId || ''\n      ).trim();\n      if (!primaryKey) {\n        throw new Error(\n          'Primary key is required to append a row to ' + sheetName\n        );\n      }\n      var dupRow = findRowByPrimaryKey(sheetToAppend, sheetName, primaryKey, -1);\n      if (dupRow !== -1) {\n        throw new Error(\n          'Duplicate record blocked: \"' +\n            primaryKey +\n            '\" already exists in ' +\n            sheetName +\n            ' (Row ' +\n            dupRow +\n            ').'\n        );\n      }\n      var nextRow = sheetToAppend.getLastRow() + 1;\n      ensureSheetColumnCapacity(sheetToAppend, alignedAppend.width);\n      sheetToAppend\n        .getRange(nextRow, 1, 1, alignedAppend.width)\n        .setValues([alignedAppend.row]);\n      SpreadsheetApp.flush();\n      return jsonResponse({\n        ok: true,\n        action: 'appendRow',\n        data: {\n          spreadsheetId: ss.getId(),\n          sheetName: sheetName,\n          recordId: primaryKey,\n          rowNumber: nextRow,\n          serverTimestamp: new Date().toISOString(),\n          apiVersion: API_VERSION,\n        },\n      });\n    }\n\n    if (action === 'appendRows') {\n      var operations = Array.isArray(payload.operations)\n        ? payload.operations\n        : [];\n      if (operations.length === 0) {\n        throw new Error('appendRows requires at least one operation.');\n      }\n      // Pre-validate all operations for duplicates before mutating any sheet\n      var preparedOps = [];\n      for (var opIdx = 0; opIdx < operations.length; opIdx++) {\n        var op = operations[opIdx];\n        var opSheetName = (op.sheetName || '').toString().trim();\n        var opSheet = ensureSheetWithHeaders(ss, opSheetName);\n        var opRecords = Array.isArray(op.records) ? op.records : null;\n        var opRows = Array.isArray(op.rows) ? op.rows : [];\n        var itemCount = opRecords ? opRecords.length : opRows.length;\n        var opPkColIdx = findPrimaryKeyColumnIndex(opSheet, opSheetName) - 1;\n        var opWidth = getLiveSheetHeaders(opSheet, opSheetName).length;\n        var normalizedRows = [];\n        var seenKeys = {};\n\n        for (var rIdx = 0; rIdx < itemCount; rIdx++) {\n          var aligned = buildAlignedRowForSheet(\n            opSheet,\n            opSheetName,\n            opRecords ? opRecords[rIdx] : null,\n            opRows[rIdx] || null,\n            null\n          );\n          var pk = String(aligned.row[opPkColIdx] || '').trim();\n          var pkUpper = pk.toUpperCase();\n          if (!pk) {\n            throw new Error(\n              'Primary key is required in batch append for ' + opSheetName\n            );\n          }\n          if (seenKeys[pkUpper]) {\n            throw new Error(\n              'Duplicate primary key \"' + pk + '\" in batch for ' + opSheetName\n            );\n          }\n          seenKeys[pkUpper] = true;\n          if (findRowByPrimaryKey(opSheet, opSheetName, pk, -1) !== -1) {\n            throw new Error(\n              'Duplicate record blocked: \"' +\n                pk +\n                '\" already exists in ' +\n                opSheetName +\n                '.'\n            );\n          }\n          normalizedRows.push(aligned.row);\n        }\n\n        preparedOps.push({\n          sheet: opSheet,\n          sheetName: opSheetName,\n          width: opWidth,\n          rows: normalizedRows,\n        });\n      }\n\n      for (var wIdx = 0; wIdx < preparedOps.length; wIdx++) {\n        var item = preparedOps[wIdx];\n        if (item.rows.length > 0) {\n          var startRow = item.sheet.getLastRow() + 1;\n          ensureSheetColumnCapacity(item.sheet, item.width);\n          item.sheet\n            .getRange(startRow, 1, item.rows.length, item.width)\n            .setValues(item.rows);\n        }\n      }\n\n      SpreadsheetApp.flush();\n      return jsonResponse({\n        ok: true,\n        action: 'appendRows',\n        data: {\n          spreadsheetId: ss.getId(),\n          committedOperations: preparedOps.length,\n          serverTimestamp: new Date().toISOString(),\n          apiVersion: API_VERSION,\n        },\n      });\n    }\n\n    if (action === 'updateRow') {\n      var updSheetName = (payload.sheetName || '').toString().trim();\n      var updSheet = ss.getSheetByName(updSheetName);\n      if (!updSheet) {\n        throw new Error('Worksheet \"' + updSheetName + '\" does not exist.');\n      }\n      var updRecordId = String(\n        payload.recordId ||\n          (payload.record && payload.record[SHEET_HEADERS[updSheetName][0]]) ||\n          (Array.isArray(payload.values) ? payload.values[0] : '') ||\n          ''\n      ).trim();\n      if (!updRecordId) {\n        throw new Error('recordId is required to update a row.');\n      }\n      var targetRow = findRowByPrimaryKey(\n        updSheet,\n        updSheetName,\n        updRecordId,\n        payload.rowNumber\n      );\n      if (targetRow === -1) {\n        throw new Error(\n          'Record \"' +\n            updRecordId +\n            '\" was not found in ' +\n            updSheetName +\n            '. Please click Sync Now to refresh latest rows.'\n        );\n      }\n      var liveWidth = getLiveSheetHeaders(updSheet, updSheetName).length;\n      ensureSheetColumnCapacity(updSheet, liveWidth);\n      var existingRowValues = updSheet\n        .getRange(targetRow, 1, 1, liveWidth)\n        .getValues()[0];\n      var alignedUpdate = buildAlignedRowForSheet(\n        updSheet,\n        updSheetName,\n        payload.record || null,\n        payload.values || null,\n        existingRowValues\n      );\n      ensureSheetColumnCapacity(updSheet, alignedUpdate.width);\n      updSheet\n        .getRange(targetRow, 1, 1, alignedUpdate.width)\n        .setValues([alignedUpdate.row]);\n      SpreadsheetApp.flush();\n      return jsonResponse({\n        ok: true,\n        action: 'updateRow',\n        data: {\n          spreadsheetId: ss.getId(),\n          sheetName: updSheetName,\n          recordId: updRecordId,\n          rowNumber: targetRow,\n          serverTimestamp: new Date().toISOString(),\n          apiVersion: API_VERSION,\n        },\n      });\n    }\n\n    if (action === 'deleteRow') {\n      var delSheetName = (payload.sheetName || '').toString().trim();\n      var delSheet = ss.getSheetByName(delSheetName);\n      if (!delSheet) {\n        throw new Error('Worksheet \"' + delSheetName + '\" does not exist.');\n      }\n      var delRecordId = (payload.recordId || '').toString().trim();\n      if (!delRecordId) {\n        throw new Error('recordId is required to delete a row.');\n      }\n      var delRow = findRowByPrimaryKey(\n        delSheet,\n        delSheetName,\n        delRecordId,\n        payload.rowNumber\n      );\n      if (delRow === -1) {\n        throw new Error(\n          'Record \"' +\n            delRecordId +\n            '\" was not found in ' +\n            delSheetName +\n            '. It may have already been deleted.'\n        );\n      }\n      delSheet.deleteRow(delRow);\n      SpreadsheetApp.flush();\n      return jsonResponse({\n        ok: true,\n        action: 'deleteRow',\n        data: {\n          spreadsheetId: ss.getId(),\n          sheetName: delSheetName,\n          recordId: delRecordId,\n          deletedRowNumber: delRow,\n          serverTimestamp: new Date().toISOString(),\n          apiVersion: API_VERSION,\n        },\n      });\n    }\n\n    return jsonResponse({\n      ok: false,\n      error: 'Unsupported POST action: ' + action,\n      apiVersion: API_VERSION,\n    });\n  } catch (err) {\n    return jsonResponse({\n      ok: false,\n      error: err && err.message ? err.message : String(err),\n      apiVersion: API_VERSION,\n    });\n  } finally {\n    if (lockAcquired) {\n      lock.releaseLock();\n    }\n  }\n}\n";
 /**
 * Returns Code.gs with the user's selected Spreadsheet ID substituted into DEFAULT_SPREADSHEET_ID.
 */
@@ -17008,6 +17270,370 @@ var SheetConnectionModal = ({ isOpen, config, activeMode, healthState, isSyncing
 				})]
 			})]
 		})
+	});
+};
+// src/components/OfficeRibbon.tsx
+var RIBBON_PINNED_STORAGE_KEY = "sitetrack_ribbon_pinned_v1";
+function getCategoryForTab(tab) {
+	if (tab === "projects" || tab === "contracts") return "operations";
+	if (tab === "ledger" || tab === "ledger2") return "reports";
+	if (tab === "contractors" || tab === "sites") return "directories";
+	if (tab === "about") return "about";
+	return "admin";
+}
+var OfficeRibbon = ({ activeTab, adminSubSection, onNavigate, counts, healthState, activeMode, spreadsheetId, lastSyncedAt, isLoadingSheet, missingSheetsCount, needsSchemaMigration, onForceSync, onOpenConnectionModal, activeUser, onOpenProfileModal, themeMode, onToggleTheme, isGoogleSitesEmbedMode = false }) => {
+	const [isPinned, setIsPinned] = (0, import_react.useState)(() => {
+		if (isGoogleSitesEmbedMode) return false;
+		try {
+			if (window.localStorage.getItem(RIBBON_PINNED_STORAGE_KEY) === "false") return false;
+			return true;
+		} catch {
+			return true;
+		}
+	});
+	const [selectedCategory, setSelectedCategory] = (0, import_react.useState)(() => getCategoryForTab(activeTab));
+	const [isPopoverOpen, setIsPopoverOpen] = (0, import_react.useState)(false);
+	const ribbonRef = (0, import_react.useRef)(null);
+	(0, import_react.useEffect)(() => {
+		setSelectedCategory(getCategoryForTab(activeTab));
+	}, [activeTab]);
+	const setPinnedMode = (nextPinned) => {
+		setIsPinned(nextPinned);
+		setIsPopoverOpen(false);
+		try {
+			window.localStorage.setItem(RIBBON_PINNED_STORAGE_KEY, String(nextPinned));
+		} catch {}
+	};
+	(0, import_react.useEffect)(() => {
+		if (isPinned || !isPopoverOpen) return;
+		const handlePointerDown = (event) => {
+			if (ribbonRef.current && !ribbonRef.current.contains(event.target)) setIsPopoverOpen(false);
+		};
+		const handleKeyDown = (event) => {
+			if (event.key === "Escape") setIsPopoverOpen(false);
+		};
+		document.addEventListener("mousedown", handlePointerDown);
+		document.addEventListener("keydown", handleKeyDown);
+		return () => {
+			document.removeEventListener("mousedown", handlePointerDown);
+			document.removeEventListener("keydown", handleKeyDown);
+		};
+	}, [isPinned, isPopoverOpen]);
+	const handleCategoryClick = (category) => {
+		if (category === "about") {
+			setSelectedCategory("about");
+			onNavigate("about");
+			setIsPopoverOpen(false);
+			return;
+		}
+		if (isPinned) {
+			setSelectedCategory(category);
+			return;
+		}
+		if (isPopoverOpen && selectedCategory === category) setIsPopoverOpen(false);
+		else {
+			setSelectedCategory(category);
+			setIsPopoverOpen(true);
+		}
+	};
+	const handleCommandNavigate = (tab, adminSub) => {
+		onNavigate(tab, adminSub);
+		if (!isPinned) setIsPopoverOpen(false);
+	};
+	const statusMeta = (() => {
+		switch (healthState) {
+			case "CONNECTING": return {
+				label: "Connecting",
+				dotClass: "bg-amber-500 animate-pulse",
+				className: "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+			};
+			case "SYNCING": return {
+				label: "Syncing",
+				dotClass: "bg-blue-500 animate-pulse",
+				className: "border-blue-300 bg-blue-50 text-blue-900 hover:bg-blue-100"
+			};
+			case "OFFLINE": return {
+				label: "Offline",
+				dotClass: "bg-slate-500",
+				className: "border-slate-300 bg-slate-100 text-slate-800 hover:bg-slate-200"
+			};
+			case "CONNECTION_ERROR": return {
+				label: "Error",
+				dotClass: "bg-red-600",
+				className: "border-red-300 bg-red-50 text-red-900 hover:bg-red-100"
+			};
+			case "CONFIGURATION_REQUIRED": return {
+				label: "Setup",
+				dotClass: "bg-amber-600",
+				className: "border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100"
+			};
+			default:
+				if (activeMode === "dev_sandbox") return {
+					label: "Sandbox",
+					dotClass: "bg-amber-500",
+					className: "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
+				};
+				if (activeMode === "public_gviz") return {
+					label: "Read-Only",
+					dotClass: "bg-blue-600",
+					className: "border-blue-300 bg-blue-50 text-blue-900 hover:bg-blue-100"
+				};
+				return {
+					label: "Connected",
+					dotClass: "bg-emerald-600",
+					className: "border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"
+				};
+		}
+	})();
+	const isRibbonBodyVisible = isPinned || isPopoverOpen;
+	const adminHasAlert = needsSchemaMigration || missingSheetsCount > 0;
+	const ribbonTabs = [
+		{
+			key: "operations",
+			label: "Operations",
+			title: "Projects, Sub-Projects, Contracts & Payments"
+		},
+		{
+			key: "reports",
+			label: "Reports",
+			title: "Printable Project Financial & Subsidiary Ledgers"
+		},
+		{
+			key: "directories",
+			label: "Directories",
+			title: "Accredited Contractors & Sites Directory"
+		},
+		{
+			key: "admin",
+			label: "Administration",
+			title: "Users & Access Matrix, Google Sheet Schema, and Export Packages",
+			hasAlert: adminHasAlert
+		},
+		{
+			key: "about",
+			label: "About",
+			title: "Application information, system status, credits & disclosure"
+		}
+	];
+	const renderCommandBtn = (opts) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+		type: "button",
+		onClick: opts.onClick,
+		disabled: opts.disabled,
+		title: opts.title || opts.label,
+		className: `relative flex flex-col items-center justify-center gap-1 rounded-md px-3 py-1.5 min-w-[78px] text-[11px] font-semibold transition-colors whitespace-nowrap disabled:opacity-50 ${opts.isActive ? "st-ribbon-btn-active shadow-xs" : "st-ribbon-btn text-slate-700 hover:text-slate-950"}`,
+		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+			className: "relative flex items-center justify-center",
+			children: [opts.icon, opts.badgeDot && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+				className: "absolute -top-0.5 -right-1 h-2 w-2 rounded-full bg-amber-500 ring-2 ring-white",
+				"aria-hidden": "true"
+			})]
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+			className: "flex items-center gap-1 leading-tight",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: opts.label }), opts.count !== void 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+				className: `font-mono text-[10px] tabular-nums ${opts.isActive ? "text-slate-200" : "text-slate-500"}`,
+				children: [
+					"(",
+					opts.count,
+					")"
+				]
+			})]
+		})]
+	});
+	const renderGroup = (label, children) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+		className: "flex flex-col justify-between border-r border-slate-300/80 pr-3.5 mr-3.5 last:border-r-0 last:pr-0 last:mr-0 shrink-0",
+		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+			className: "flex items-center gap-2",
+			children
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+			className: "mt-1 text-center text-[10px] font-medium tracking-wide text-slate-500 select-none",
+			children: label
+		})]
+	});
+	const connectionTooltip = [
+		`Status: ${statusMeta.label}`,
+		spreadsheetId ? `Sheet ID: ${spreadsheetId}` : "",
+		lastSyncedAt ? `Last Synced: ${formatSyncTimestamp(lastSyncedAt)}` : "Not yet synced",
+		"Click to configure Google Sheet connection"
+	].filter(Boolean).join(" · ");
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("header", {
+		ref: ribbonRef,
+		className: "no-print sticky top-0 z-30 border-b border-slate-300 select-none shadow-xs",
+		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "st-ribbon-tabbar flex h-11 items-stretch justify-between gap-2 px-3 sm:px-5 border-b border-slate-300/80",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "flex items-stretch gap-1 sm:gap-2 min-w-0 overflow-x-auto",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+					type: "button",
+					onClick: () => handleCommandNavigate("projects"),
+					className: "inline-flex items-center gap-2 pr-2 sm:pr-3 mr-1 border-r border-slate-300 text-sm font-bold tracking-tight text-slate-900 hover:text-slate-700 shrink-0 whitespace-nowrap",
+					title: "SiteTrack Pro — Go to Projects",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", {
+						src: "./logo.svg",
+						alt: "SiteTrack Pro",
+						width: 20,
+						height: 20,
+						className: "h-5 w-5 rounded shrink-0"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+						className: "hidden sm:inline",
+						children: "SiteTrack Pro"
+					})]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("nav", {
+					"aria-label": "Ribbon tabs",
+					className: "flex items-stretch gap-1 shrink-0",
+					children: ribbonTabs.map((tab) => {
+						const isSelectedTab = selectedCategory === tab.key && (isRibbonBodyVisible || tab.key === "about");
+						const isCurrentSectionTab = getCategoryForTab(activeTab) === tab.key;
+						return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							type: "button",
+							role: "tab",
+							"aria-selected": isSelectedTab,
+							title: tab.title,
+							onClick: () => handleCategoryClick(tab.key),
+							className: `relative inline-flex items-center gap-1.5 px-3 text-xs font-semibold transition-colors whitespace-nowrap border-b-2 ${isSelectedTab ? "border-slate-900 bg-slate-50 text-slate-950" : isCurrentSectionTab ? "border-slate-500 text-slate-900 hover:bg-white/60" : "border-transparent text-slate-600 hover:bg-white/60 hover:text-slate-900"}`,
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: tab.label }), tab.hasAlert && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "h-1.5 w-1.5 rounded-full bg-amber-500 shrink-0",
+								title: "Schema action available in Sheet & Schema"
+							})]
+						}, tab.key);
+					})
+				})]
+			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "flex items-center gap-1.5 shrink-0",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: onOpenConnectionModal,
+						className: `inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${statusMeta.className}`,
+						title: connectionTooltip,
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `h-2 w-2 rounded-full shrink-0 ${statusMeta.dotClass}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: statusMeta.label })]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: onForceSync,
+						disabled: isLoadingSheet || healthState === "CONNECTING",
+						className: "inline-flex items-center gap-1 rounded-md bg-slate-900 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap",
+						title: lastSyncedAt ? `Sync with Google Sheets · Last synced ${formatSyncTimestamp(lastSyncedAt)}` : "Sync with Google Sheets",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: `h-3 w-3 ${isLoadingSheet || healthState === "SYNCING" ? "animate-spin" : ""}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "hidden sm:inline",
+							children: healthState === "CONNECTION_ERROR" || healthState === "OFFLINE" ? "Retry" : isLoadingSheet ? "Syncing" : "Sync"
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						onClick: onOpenProfileModal,
+						className: "hidden sm:inline-flex items-center gap-1.5 rounded-md border border-slate-300 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 whitespace-nowrap",
+						title: `Active Profile: ${activeUser.fullName} (${activeUser.roleTitle}) — click to view or switch user`,
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(UserCog, { className: "h-3.5 w-3.5 text-slate-500 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "hidden lg:inline max-w-[115px] truncate",
+							children: activeUser.fullName
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: onToggleTheme,
+						className: "inline-flex items-center justify-center rounded-md border border-slate-300 bg-white p-1.5 text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors",
+						title: themeMode === "dark-grey" ? "Switch to Light Mode" : "Switch to Dark Mode",
+						"aria-label": "Toggle Light or Dark mode",
+						children: themeMode === "dark-grey" ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Sun, { className: "h-3.5 w-3.5 text-amber-500" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Moon, { className: "h-3.5 w-3.5 text-slate-600" })
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+						type: "button",
+						onClick: () => setPinnedMode(!isPinned),
+						className: `inline-flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${isPinned ? "border-slate-300 bg-white text-slate-700 hover:bg-slate-100" : "border-blue-300 bg-blue-50 text-blue-900 hover:bg-blue-100"}`,
+						title: isPinned ? "Hide Ribbon (Tabs Only) — click to auto-hide the ribbon" : "Show Ribbon Always — click to pin the ribbon in view",
+						children: isPinned ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChevronUp, { className: "h-3.5 w-3.5 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "hidden md:inline",
+							children: "Hide Ribbon"
+						})] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChevronDown, { className: "h-3.5 w-3.5 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "hidden md:inline",
+							children: "Show Ribbon"
+						})] })
+					})
+				]
+			})]
+		}), isRibbonBodyVisible && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+			role: "tabpanel",
+			className: `st-ribbon-surface px-3 sm:px-5 py-2 flex items-stretch justify-between gap-3 ${isPinned ? "relative" : "absolute left-0 right-0 top-full z-40 border-b border-slate-300 shadow-xl"}`,
+			children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "flex items-stretch overflow-x-auto pb-0.5 min-w-0",
+				children: [
+					selectedCategory === "operations" && renderGroup("Workspace", /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [renderCommandBtn({
+						label: "Projects",
+						icon: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FolderKanban, { className: "h-4 w-4" }),
+						count: counts.projects,
+						isActive: activeTab === "projects",
+						title: "Manage projects, sub-project progress, and related contracts & payments",
+						onClick: () => handleCommandNavigate("projects")
+					}), renderCommandBtn({
+						label: "Contracts & Payments",
+						icon: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FileSpreadsheet, { className: "h-4 w-4" }),
+						count: counts.contracts,
+						isActive: activeTab === "contracts",
+						title: "Award TCPs, track BIR taxes, and manage chronological payment history",
+						onClick: () => handleCommandNavigate("contracts")
+					})] })),
+					selectedCategory === "reports" && renderGroup("Accounting Ledgers", /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [renderCommandBtn({
+						label: "Ledger",
+						icon: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(BookOpen, { className: "h-4 w-4" }),
+						isActive: activeTab === "ledger",
+						title: "Printable project financial and payment history ledger",
+						onClick: () => handleCommandNavigate("ledger")
+					}), renderCommandBtn({
+						label: "Ledger 2",
+						icon: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(BookMarked, { className: "h-4 w-4" }),
+						isActive: activeTab === "ledger2",
+						title: "Subsidiary running-balance journal, account reconciliation, and formal printable statement",
+						onClick: () => handleCommandNavigate("ledger2")
+					})] })),
+					selectedCategory === "directories" && renderGroup("Master Registries", /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [renderCommandBtn({
+						label: "Contractors",
+						icon: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(HardHat, { className: "h-4 w-4" }),
+						count: counts.contractors,
+						isActive: activeTab === "contractors",
+						title: "Accredited contractors, specialties, active contracts, and summary attachments",
+						onClick: () => handleCommandNavigate("contractors")
+					}), renderCommandBtn({
+						label: "Sites",
+						icon: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Building2, { className: "h-4 w-4" }),
+						count: counts.sites,
+						isActive: activeTab === "sites",
+						title: "Project locations, site codes, and developers",
+						onClick: () => handleCommandNavigate("sites")
+					})] })),
+					selectedCategory === "admin" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+						renderGroup("Access Control", renderCommandBtn({
+							label: "Users & Access",
+							icon: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Shield, { className: "h-4 w-4" }),
+							isActive: activeTab === "admin" && adminSubSection === "accounts_dashboard",
+							title: "Manage user profiles and granular View / Add / Edit module permissions",
+							onClick: () => handleCommandNavigate("admin", "accounts_dashboard")
+						})),
+						renderGroup("Database & Schema", renderCommandBtn({
+							label: "Sheet & Schema",
+							icon: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(SlidersVertical, { className: "h-4 w-4" }),
+							badgeDot: adminHasAlert,
+							isActive: activeTab === "admin" && adminSubSection === "backend_and_maintenance",
+							title: needsSchemaMigration ? "Schema migration available — click to upgrade populated sheets and clean blank columns safely" : "Manage Google Sheet schema, Read & Write diagnostics, and Project Types",
+							onClick: () => handleCommandNavigate("admin", "backend_and_maintenance")
+						})),
+						renderGroup("Deployment", renderCommandBtn({
+							label: "Export Packages",
+							icon: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "h-4 w-4" }),
+							isActive: activeTab === "admin" && adminSubSection === "hosting_packages",
+							title: "Download self-contained GitHub Pages, Netlify, and Google Sites deployment ZIPs",
+							onClick: () => handleCommandNavigate("admin", "hosting_packages")
+						}))
+					] }),
+					selectedCategory === "about" && renderGroup("Application", renderCommandBtn({
+						label: "About SiteTrack Pro",
+						icon: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Info, { className: "h-4 w-4" }),
+						isActive: activeTab === "about",
+						title: "Version info, system architecture, creator credit, and AI disclosure",
+						onClick: () => handleCommandNavigate("about")
+					}))
+				]
+			})
+		})]
 	});
 };
 // src/components/FormDrawerModal.tsx
@@ -17827,21 +18453,19 @@ var AdminAccountManagementDashboard = ({ userAccounts, activeUser, canAddAccount
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "flex items-center justify-between border-b border-slate-200 px-6 py-4",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center gap-2.5",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Users, { className: "h-4 w-4 text-slate-800" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
-							className: "text-sm font-bold text-slate-900",
-							children: "Admin Account Management · Create User & Assign Module Access"
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-							className: "text-xs text-slate-500",
-							children: [
-								"Configure user profile and granular ",
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "font-mono",
-									children: "View / Add / Edit"
-								}),
-								" permissions across all 6 application modules."
-							]
-						})] })]
+						className: "flex items-center gap-2",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Users, { className: "h-4 w-4 text-slate-800 shrink-0" }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+								className: "text-sm font-bold text-slate-900",
+								children: "Create User Account"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "inline-flex text-slate-400 hover:text-slate-600 cursor-help shrink-0",
+								title: "Configure a new user profile and granular View / Add / Edit permissions across all 6 application modules.",
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Info, { className: "h-3.5 w-3.5" })
+							})
+						]
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
 						onClick: () => setIsCreateOpen(!isCreateOpen),
@@ -18158,23 +18782,21 @@ var AdminAccountManagementDashboard = ({ userAccounts, activeUser, canAddAccount
 				className: "rounded-lg border border-slate-200 bg-white",
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-200 px-6 py-4",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h2", {
-						className: "text-sm font-bold text-slate-900",
-						children: [
-							"Registered User Accounts & Module Access Matrix (",
-							SHEET_NAMES.USER_ACCOUNTS,
-							" Sheet)"
-						]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-						className: "text-xs text-slate-500",
-						children: [
-							"Click ",
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Switch Profile" }),
-							" on any row to test the application as that user, or click ",
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Edit Access" }),
-							" to modify their View / Add / Edit rights."
-						]
-					})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center gap-1.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h2", {
+							className: "text-sm font-bold text-slate-900",
+							children: [
+								"Registered User Accounts (",
+								userAccounts.length,
+								")"
+							]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "inline-flex text-slate-400 hover:text-slate-600 cursor-help shrink-0",
+							title: `Stored in ${SHEET_NAMES.USER_ACCOUNTS}. Click Switch Profile on any row to test as that user, or Edit Access to modify their View / Add / Edit rights.`,
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Info, { className: "h-3.5 w-3.5" })
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
 						className: "text-[11px] font-mono text-slate-500",
 						children: [
 							"Legend: ",
@@ -18905,17 +19527,16 @@ function printProjectDetailsAttachment(params) {
 	const totalBalance = activeContracts.reduce((s, c) => roundCurrency(s + (rollups[c.contractId]?.remainingTCPAfterReceived || 0)), 0);
 	const totalRetention = activeContracts.reduce((s, c) => roundCurrency(s + (rollups[c.contractId]?.unreleasedRetentionHoldback || 0)), 0);
 	const subRowsHtml = subProjects.length > 0 ? subProjects.map((sp) => `<tr>
-              <td class="mono">${escapeHtml(sp.subProjectCode)}</td>
-              <td>${escapeHtml(sp.subProjectName)}</td>
+              <td><strong>${escapeHtml(sp.subProjectName)}</strong></td>
               <td><span class="badge">${escapeHtml(sp.status)}</span></td>
               <td class="num">${escapeHtml(sp.progress)}%</td>
               <td>${escapeHtml(formatDateReadable(sp.targetDate))}</td>
               <td>${escapeHtml(sp.remarks || "—")}</td>
-            </tr>`).join("") : "<tr><td colspan=\"6\" class=\"muted\">No sub-projects linked to this project.</td></tr>";
+            </tr>`).join("") : "<tr><td colspan=\"5\" class=\"muted\">No sub-projects linked to this project.</td></tr>";
 	const contractRowsHtml = contracts.length > 0 ? contracts.map((c) => {
 		const r = rollups[c.contractId];
 		return `<tr>
-              <td class="mono">${escapeHtml(c.subProjectCode)}</td>
+              <td><strong>${escapeHtml(c.subProjectName || "Sub-Project")}</strong></td>
               <td>${escapeHtml(c.contractorName)}<div class="muted">${escapeHtml(c.tcpType)} · ${escapeHtml(c.contractStatus)}</div></td>
               <td>${escapeHtml(formatDateReadable(c.awardDate))}</td>
               <td class="num">${escapeHtml(formatCurrency(c.tcpAmount))}</td>
@@ -18927,24 +19548,20 @@ function printProjectDetailsAttachment(params) {
 	const bodyHtml = `
     <table class="meta-grid">
       <tr>
-        <td class="k">Project Code</td>
-        <td class="mono"><strong>${escapeHtml(project.mainProjectCode)}</strong></td>
+        <td class="k">Project Name</td>
+        <td><strong>${escapeHtml(project.projectName)}</strong></td>
         <td class="k">Status</td>
         <td><span class="badge">${escapeHtml(project.status)}</span></td>
       </tr>
       <tr>
-        <td class="k">Project Name</td>
-        <td colspan="3"><strong>${escapeHtml(project.projectName)}</strong></td>
-      </tr>
-      <tr>
         <td class="k">Site / Location</td>
-        <td>${escapeHtml(project.siteCode)} — ${escapeHtml(project.siteName)}</td>
+        <td>${escapeHtml(project.siteName)}</td>
         <td class="k">Developer</td>
         <td>${escapeHtml(project.developer || "—")}</td>
       </tr>
       <tr>
-        <td class="k">Classification</td>
-        <td>${escapeHtml(project.typeCode)} — ${escapeHtml(project.typeName)}</td>
+        <td class="k">Project Type</td>
+        <td>${escapeHtml(project.typeName || project.typeCode)}</td>
         <td class="k">Unit / Updated</td>
         <td>${escapeHtml(project.unitIdentifier || "—")} · Updated ${escapeHtml(formatDateReadable(project.updatedAt))}</td>
       </tr>
@@ -18977,12 +19594,11 @@ function printProjectDetailsAttachment(params) {
     <table class="data-table">
       <thead>
         <tr>
-          <th style="width:18%">Sub-Project Code</th>
-          <th style="width:24%">Sub-Project Name</th>
-          <th style="width:12%">Status</th>
-          <th style="width:8%" class="num">Prog.</th>
-          <th style="width:13%">Target Date</th>
-          <th style="width:25%">Remarks</th>
+          <th style="width:36%">Sub-Project Name</th>
+          <th style="width:13%">Status</th>
+          <th style="width:9%" class="num">Prog.</th>
+          <th style="width:14%">Target Date</th>
+          <th style="width:28%">Remarks</th>
         </tr>
       </thead>
       <tbody>${subRowsHtml}</tbody>
@@ -18992,8 +19608,8 @@ function printProjectDetailsAttachment(params) {
     <table class="data-table">
       <thead>
         <tr>
-          <th style="width:18%">Sub-Project</th>
-          <th style="width:24%">Contractor / Type</th>
+          <th style="width:20%">Sub-Project</th>
+          <th style="width:22%">Contractor / Type</th>
           <th style="width:11%">Award Date</th>
           <th style="width:12%" class="num">TCP Amount</th>
           <th style="width:12%" class="num">Gross Paid</th>
@@ -19014,8 +19630,8 @@ function printProjectDetailsAttachment(params) {
     </table>
   `;
 	triggerIframePrint(buildPrintDocumentHtml({
-		docTitle: `Project Summary — ${project.mainProjectCode}`,
-		docReference: `PRJ-${project.mainProjectCode}`,
+		docTitle: `Project Summary — ${project.projectName}`,
+		docReference: project.projectId,
 		docCategory: "Project Details & Financial Summary Attachment",
 		preparedBy,
 		orientation: "portrait",
@@ -19054,14 +19670,10 @@ function printSubProjectDetailsAttachment(params) {
 	const bodyHtml = `
     <table class="meta-grid">
       <tr>
-        <td class="k">Sub-Project Code</td>
-        <td class="mono"><strong>${escapeHtml(subProject.subProjectCode)}</strong></td>
-        <td class="k">Parent Project</td>
-        <td class="mono">${escapeHtml(subProject.mainProjectCode)}${project ? ` (${escapeHtml(project.siteCode)})` : ""}</td>
-      </tr>
-      <tr>
         <td class="k">Sub-Project Name</td>
-        <td colspan="3"><strong>${escapeHtml(subProject.subProjectName)}</strong></td>
+        <td><strong>${escapeHtml(subProject.subProjectName)}</strong></td>
+        <td class="k">Parent Project</td>
+        <td><strong>${escapeHtml(project?.projectName || project?.siteName || subProject.projectId)}</strong></td>
       </tr>
       <tr>
         <td class="k">Status &amp; Progress</td>
@@ -19128,8 +19740,8 @@ function printSubProjectDetailsAttachment(params) {
     </table>
   `;
 	triggerIframePrint(buildPrintDocumentHtml({
-		docTitle: `Sub-Project Details — ${subProject.subProjectCode}`,
-		docReference: `SUB-${subProject.subProjectCode}`,
+		docTitle: `Sub-Project Details — ${subProject.subProjectName}`,
+		docReference: subProject.subProjectId,
 		docCategory: "Sub-Project Progress & Cost Attachment",
 		preparedBy,
 		orientation: "portrait",
@@ -19182,14 +19794,14 @@ function printContractPaymentHistoryAttachment(params) {
 	const bodyHtml = `
     <table class="meta-grid">
       <tr>
-        <td class="k">Project / Sub-Project</td>
-        <td><strong class="mono">${escapeHtml(contract.mainProjectCode)}</strong> · ${escapeHtml(contract.subProjectCode)} (${escapeHtml(contract.subProjectName)})</td>
+        <td class="k">Sub-Project</td>
+        <td><strong>${escapeHtml(contract.subProjectName || contract.subProjectId)}</strong></td>
         <td class="k">Contract Status</td>
         <td><span class="badge">${escapeHtml(contract.contractStatus)}</span> · ${escapeHtml(contract.tcpType)}</td>
       </tr>
       <tr>
         <td class="k">Contractor / Payee</td>
-        <td><strong>${escapeHtml(contract.contractorName)}</strong> (${escapeHtml(contract.contractorCode)})</td>
+        <td><strong>${escapeHtml(contract.contractorName)}</strong></td>
         <td class="k">Award Date</td>
         <td>${escapeHtml(formatDateReadable(contract.awardDate))}</td>
       </tr>
@@ -19268,8 +19880,8 @@ function printContractPaymentHistoryAttachment(params) {
     </div>
   `;
 	triggerIframePrint(buildPrintDocumentHtml({
-		docTitle: `Contract Payment History — ${contract.subProjectCode}`,
-		docReference: `CTR-${contract.contractId}`,
+		docTitle: `Contract Payment History — ${contract.subProjectName || contract.contractId}`,
+		docReference: contract.contractId,
 		docCategory: "Contract Statement & Chronological Payment History",
 		preparedBy,
 		orientation: "landscape",
@@ -19289,15 +19901,14 @@ function printContractorInfoAttachment(params) {
 	const rowsHtml = contracts.length > 0 ? contracts.map((c) => {
 		const r = rollups[c.contractId];
 		return `<tr>
-              <td class="mono">${escapeHtml(c.mainProjectCode)}</td>
-              <td>${escapeHtml(c.subProjectCode)} — ${escapeHtml(c.subProjectName)}</td>
+              <td>${escapeHtml(c.subProjectName || c.subProjectId)}</td>
               <td>${escapeHtml(c.tcpType)} · <span class="badge">${escapeHtml(c.contractStatus)}</span></td>
               <td>${escapeHtml(formatDateReadable(c.awardDate))}</td>
               <td class="num">${escapeHtml(formatCurrency(c.tcpAmount))}</td>
               <td class="num">${escapeHtml(formatCurrency(r?.receivedGrossDeducted || 0))}</td>
               <td class="num">${escapeHtml(formatCurrency(r?.remainingTCPAfterReceived || 0))}</td>
             </tr>`;
-	}).join("") : "<tr><td colspan=\"7\" class=\"muted\">No contracts currently awarded to this contractor.</td></tr>";
+	}).join("") : "<tr><td colspan=\"6\" class=\"muted\">No contracts currently awarded to this contractor.</td></tr>";
 	const bodyHtml = `
     <table class="meta-grid">
       <tr>
@@ -19351,19 +19962,18 @@ function printContractorInfoAttachment(params) {
     <table class="data-table">
       <thead>
         <tr>
-          <th style="width:14%">Project</th>
-          <th style="width:26%">Sub-Project</th>
-          <th style="width:15%">Type / Status</th>
-          <th style="width:11%">Award Date</th>
+          <th style="width:36%">Sub-Project</th>
+          <th style="width:16%">Type / Status</th>
+          <th style="width:12%">Award Date</th>
           <th style="width:12%" class="num">TCP Amount</th>
-          <th style="width:11%" class="num">Gross Paid</th>
-          <th style="width:11%" class="num">Balance</th>
+          <th style="width:12%" class="num">Gross Paid</th>
+          <th style="width:12%" class="num">Balance</th>
         </tr>
       </thead>
       <tbody>${rowsHtml}</tbody>
       <tfoot>
         <tr>
-          <td colspan="4">Active Contract Totals</td>
+          <td colspan="3">Active Contract Totals</td>
           <td class="num">${escapeHtml(formatCurrency(totalTcp))}</td>
           <td class="num">${escapeHtml(formatCurrency(totalPaid))}</td>
           <td class="num">${escapeHtml(formatCurrency(totalBalance))}</td>
@@ -19385,7 +19995,6 @@ var AUTO_CREATION_STATUS = "Started";
 function createInitialSubDraft(index = 1) {
 	return {
 		id: `draft-${Date.now()}-${index}-${Math.random().toString(36).slice(2, 6)}`,
-		subProjectCode: "",
 		subProjectName: "",
 		status: AUTO_CREATION_STATUS,
 		progress: 0,
@@ -19402,12 +20011,14 @@ function getStatusBadgeClass(status) {
 		default: return "bg-slate-100 text-slate-700 border border-slate-200";
 	}
 }
-var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, contractsTCP, contractPayments = [], modulePermission, canAwardContracts, activeUser, onOpenProfileModal, onOpenAdminAccounts, onCreateProject, onAddSubProjectToExisting, onUpdateMainProjectStatus, onDeleteMainProject, onUpdateSubProject, onDeleteSubProject, onNavigateTab, onOpenAwardTCPForSubProject, requestConfirmation }) => {
+var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, contractsTCP, contractPayments = [], modulePermission, canAwardContracts, activeUser, onOpenProfileModal, onOpenAdminAccounts, onCreateProject, onAddSubProjectToExisting, onUpdateMainProjectStatus, onDeleteMainProject, onUpdateSubProject, onDeleteSubProject, onNavigateTab, onOpenProjectLedger, onOpenAwardTCPForSubProject, requestConfirmation }) => {
 	const activeProjectTypes = (0, import_react.useMemo)(() => projectTypes.filter((t) => t.active), [projectTypes]);
+	const projectTypesByCode = (0, import_react.useMemo)(() => new Map(projectTypes.map((t) => [t.typeCode, t])), [projectTypes]);
+	const sitesByCode = (0, import_react.useMemo)(() => new Map(sites.map((s) => [s.siteCode, s])), [sites]);
 	const [searchQuery, setSearchQuery] = (0, import_react.useState)("");
 	const [statusFilter, setStatusFilter] = (0, import_react.useState)("ALL");
 	const [siteFilter, setSiteFilter] = (0, import_react.useState)("ALL");
-	const [sortBy, setSortBy] = (0, import_react.useState)("code");
+	const [sortBy, setSortBy] = (0, import_react.useState)("name");
 	const [sortDir, setSortDir] = (0, import_react.useState)("asc");
 	const [page, setPage] = (0, import_react.useState)(1);
 	const PAGE_SIZE = 15;
@@ -19438,7 +20049,6 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 	const [isSubDrawerOpen, setIsSubDrawerOpen] = (0, import_react.useState)(false);
 	const [editingSubProject, setEditingSubProject] = (0, import_react.useState)(null);
 	const [subParentProjectId, setSubParentProjectId] = (0, import_react.useState)("");
-	const [subCodeInput, setSubCodeInput] = (0, import_react.useState)("");
 	const [subNameInput, setSubNameInput] = (0, import_react.useState)("");
 	const [subStatusInput, setSubStatusInput] = (0, import_react.useState)("Started");
 	const [subProgressInput, setSubProgressInput] = (0, import_react.useState)(0);
@@ -19475,12 +20085,12 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 			if (!q) return true;
 			return [
 				p.projectId,
-				p.mainProjectCode,
 				p.projectName,
 				p.siteCode,
 				p.siteName,
 				p.developer,
 				p.typeCode,
+				p.typeName,
 				p.unitIdentifier
 			].join(" ").toLowerCase().includes(q);
 		});
@@ -19513,15 +20123,16 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 		if (!q) return projects;
 		return projects.filter((p) => [
 			p.projectId,
-			p.mainProjectCode,
 			p.projectName,
 			p.siteCode,
 			p.siteName,
 			p.developer,
 			p.typeCode,
+			p.typeName,
 			p.unitIdentifier
 		].join(" ").toLowerCase().includes(q));
 	}, [projects, projectDropdownSearch]);
+	const subProjectsById = (0, import_react.useMemo)(() => new Map(subProjects.map((sp) => [sp.subProjectId, sp])), [subProjects]);
 	const subProjectsByProject = (0, import_react.useMemo)(() => {
 		const map = {};
 		for (const sp of subProjects) {
@@ -19560,9 +20171,22 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 	const sortedProjects = (0, import_react.useMemo)(() => {
 		const dir = sortDir === "asc" ? 1 : -1;
 		return [...filteredProjects].sort((a, b) => {
-			if (sortBy === "code") return a.mainProjectCode.localeCompare(b.mainProjectCode) * dir;
 			if (sortBy === "name") return (a.projectName || "").localeCompare(b.projectName || "") * dir;
-			if (sortBy === "site") return a.siteCode.localeCompare(b.siteCode) * dir;
+			if (sortBy === "site") {
+				const sa = sitesByCode.get(a.siteCode)?.siteName || a.siteName || a.siteCode;
+				const sb = sitesByCode.get(b.siteCode)?.siteName || b.siteName || b.siteCode;
+				return sa.localeCompare(sb) * dir;
+			}
+			if (sortBy === "developer") {
+				const da = a.developer || sitesByCode.get(a.siteCode)?.developer || "";
+				const db = b.developer || sitesByCode.get(b.siteCode)?.developer || "";
+				return da.localeCompare(db) * dir;
+			}
+			if (sortBy === "type") {
+				const ta = a.typeName || projectTypesByCode.get(a.typeCode)?.typeName || a.typeCode;
+				const tb = b.typeName || projectTypesByCode.get(b.typeCode)?.typeName || b.typeCode;
+				return ta.localeCompare(tb) * dir;
+			}
 			if (sortBy === "status") return a.status.localeCompare(b.status) * dir;
 			if (sortBy === "subs") return ((subProjectsByProject[a.projectId] || []).length - (subProjectsByProject[b.projectId] || []).length) * dir;
 			return ((tcpStatsByProject[a.projectId]?.totalTcp || 0) - (tcpStatsByProject[b.projectId]?.totalTcp || 0)) * dir;
@@ -19571,6 +20195,8 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 		filteredProjects,
 		sortBy,
 		sortDir,
+		sitesByCode,
+		projectTypesByCode,
 		subProjectsByProject,
 		tcpStatsByProject
 	]);
@@ -19584,7 +20210,7 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 		if (sortBy === col) setSortDir((prev) => prev === "asc" ? "desc" : "asc");
 		else {
 			setSortBy(col);
-			setSortDir("asc");
+			setSortDir(col === "tcp" || col === "subs" ? "desc" : "asc");
 		}
 		setPage(1);
 	};
@@ -19595,13 +20221,15 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 	const openedProjectPayments = (0, import_react.useMemo)(() => {
 		if (!openedProject) return [];
 		const contractIds = new Set(openedProjectContracts.map((c) => c.contractId));
-		return contractPayments.filter((p) => contractIds.has(p.contractId) || p.mainProjectCode === openedProject.mainProjectCode).sort((a, b) => {
+		const subIds = new Set((subProjectsByProject[openedProject.projectId] || []).map((sp) => sp.subProjectId));
+		return contractPayments.filter((p) => contractIds.has(p.contractId) || subIds.has(p.subProjectId)).sort((a, b) => {
 			const da = a.cvDate || a.rfpDate || a.updatedAt || "";
 			return (b.cvDate || b.rfpDate || b.updatedAt || "").localeCompare(da) || b.paymentId.localeCompare(a.paymentId);
 		});
 	}, [
 		openedProject,
 		openedProjectContracts,
+		subProjectsByProject,
 		contractPayments
 	]);
 	if (!modulePermission.view) return /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ModuleViewRestrictedState, {
@@ -19610,9 +20238,6 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 		onOpenProfileModal,
 		onOpenAdminAccounts
 	});
-	const normalizedUnitId = unitIdentifier.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
-	const assembledMainCode = `${selectedSiteCode || "SITE"}-${selectedTypeCode || "TYPE"}-${normalizedUnitId || "UNIT"}`;
-	const duplicateMainProject = normalizedUnitId ? projects.find((p) => p.unitIdentifier.toUpperCase() === normalizedUnitId || selectedSiteCode && selectedTypeCode && p.mainProjectCode.toUpperCase() === assembledMainCode.toUpperCase()) : void 0;
 	const openCreateProjectDrawer = () => {
 		setSelectedSiteCode(sites[0]?.siteCode || "");
 		setSelectedTypeCode(activeProjectTypes[0]?.typeCode || "");
@@ -19639,37 +20264,21 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 			setCreateFormError("Please select an active Project Type.");
 			return;
 		}
-		if (!normalizedUnitId) {
-			setCreateFormError("Unit / Lot Identifier is required (e.g. 1601, B12L04).");
-			return;
-		}
-		if (duplicateMainProject) {
-			setCreateFormError(`Duplicate unit/project code: already registered under ${duplicateMainProject.mainProjectCode}.`);
-			return;
-		}
 		if (!projectName.trim()) {
 			setCreateFormError("Project Name / Description is required.");
 			return;
 		}
 		const preparedSubs = [];
-		const seenSubCodes = /* @__PURE__ */ new Set();
 		for (let i = 0; i < subDrafts.length; i++) {
 			const d = subDrafts[i];
-			if (!d.subProjectCode.trim() && !d.subProjectName.trim()) continue;
-			const cleanSubCode = d.subProjectCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
-			if (!cleanSubCode || !d.subProjectName.trim()) {
-				setCreateFormError(`Sub-Project #${i + 1} requires both a Code and a Scope Name.`);
+			if (!d.subProjectName.trim() && !d.remarks.trim() && !d.targetDate) continue;
+			if (!d.subProjectName.trim()) {
+				setCreateFormError(`Sub-Project #${i + 1} requires a Scope Name.`);
 				return;
 			}
-			const fullSubCode = cleanSubCode.startsWith(assembledMainCode) ? cleanSubCode : `${assembledMainCode}-${cleanSubCode}`;
-			if (seenSubCodes.has(fullSubCode) || subProjects.some((sp) => sp.subProjectCode.toUpperCase() === fullSubCode.toUpperCase())) {
-				setCreateFormError(`Sub-Project Code "${fullSubCode}" already exists.`);
-				return;
-			}
-			seenSubCodes.add(fullSubCode);
+			const nextSubId = `SUB-${String(nextSubProjectBaseNum + preparedSubs.length).padStart(4, "0")}`;
 			preparedSubs.push({
-				subProjectId: `SUB-${String(nextSubProjectBaseNum + preparedSubs.length).padStart(4, "0")}`,
-				subProjectCode: fullSubCode,
+				subProjectId: nextSubId,
 				subProjectName: d.subProjectName.trim(),
 				status: AUTO_CREATION_STATUS,
 				progress: 0,
@@ -19679,32 +20288,31 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 		}
 		const mainPayload = {
 			projectId: nextProjectId,
-			mainProjectCode: assembledMainCode,
 			siteCode: site.siteCode,
 			siteName: site.siteName,
 			developer: site.developer,
 			typeCode: pType.typeCode,
 			typeName: pType.typeName,
-			unitIdentifier: normalizedUnitId,
+			unitIdentifier: unitIdentifier.trim(),
 			projectName: projectName.trim(),
 			status: AUTO_CREATION_STATUS
 		};
 		requestConfirmation({
-			title: `Create Project — ${mainPayload.mainProjectCode}`,
-			description: `Create Main Project ${mainPayload.mainProjectCode} with ${preparedSubs.length} linked Sub-Project(s).`,
+			title: `Create Project — ${mainPayload.projectName}`,
+			description: `Create Project "${mainPayload.projectName}" with ${preparedSubs.length} linked Sub-Project(s).`,
 			sheetName: preparedSubs.length > 0 ? `${SHEET_NAMES.PROJECTS}, ${SHEET_NAMES.SUB_PROJECTS}` : SHEET_NAMES.PROJECTS,
 			details: [
 				{
-					label: "Project ID",
-					value: mainPayload.projectId
-				},
-				{
-					label: "Main Project Code",
-					value: mainPayload.mainProjectCode
-				},
-				{
 					label: "Project Name",
 					value: mainPayload.projectName
+				},
+				{
+					label: "Site",
+					value: site.siteName
+				},
+				{
+					label: "Project Type",
+					value: pType.typeName
 				},
 				{
 					label: "Initial Sub-Projects",
@@ -19729,23 +20337,16 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 		if (!editingMainProject) return;
 		const trimmedName = editMainName.trim() || editingMainProject.projectName;
 		requestConfirmation({
-			title: `Update Project — ${editingMainProject.mainProjectCode}`,
-			description: `Save updated project name and status for ${editingMainProject.mainProjectCode}.`,
+			title: `Update Project — ${trimmedName}`,
+			description: `Save updated project name and status for "${trimmedName}".`,
 			sheetName: SHEET_NAMES.PROJECTS,
-			details: [
-				{
-					label: "Project Code",
-					value: editingMainProject.mainProjectCode
-				},
-				{
-					label: "Project Name",
-					value: trimmedName
-				},
-				{
-					label: "Status",
-					value: editMainStatus
-				}
-			],
+			details: [{
+				label: "Project Name",
+				value: trimmedName
+			}, {
+				label: "Status",
+				value: editMainStatus
+			}],
 			confirmLabel: "Save Project Changes",
 			onConfirm: async () => {
 				await onUpdateMainProjectStatus(editingMainProject, editMainStatus, trimmedName);
@@ -19757,17 +20358,17 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 		const subs = subProjectsByProject[proj.projectId] || [];
 		const contracts = tcpStatsByProject[proj.projectId]?.count || 0;
 		requestConfirmation({
-			title: `Delete Project — ${proj.mainProjectCode}`,
-			description: subs.length > 0 || contracts > 0 ? `Project ${proj.mainProjectCode} still has ${subs.length} Sub-Project(s) and ${contracts} Contract(s). Delete child records first.` : `Permanently delete Main Project "${proj.projectName}" (${proj.mainProjectCode}) from the Projects worksheet.`,
+			title: `Delete Project — ${proj.projectName}`,
+			description: subs.length > 0 || contracts > 0 ? `Project "${proj.projectName}" still has ${subs.length} Sub-Project(s) and ${contracts} Contract(s). Delete child records first.` : `Permanently delete Project "${proj.projectName}" from the Projects worksheet.`,
 			sheetName: SHEET_NAMES.PROJECTS,
 			details: [
 				{
-					label: "Project ID",
-					value: proj.projectId
+					label: "Project Name",
+					value: proj.projectName
 				},
 				{
-					label: "Project Code",
-					value: proj.mainProjectCode
+					label: "Site",
+					value: proj.siteName || "—"
 				},
 				{
 					label: "Linked Sub-Projects",
@@ -19784,7 +20385,6 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 	const openAddSubDrawer = (parent) => {
 		setEditingSubProject(null);
 		setSubParentProjectId(parent.projectId);
-		setSubCodeInput("");
 		setSubNameInput("");
 		setSubStatusInput(AUTO_CREATION_STATUS);
 		setSubProgressInput(0);
@@ -19796,7 +20396,6 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 	const openEditSubDrawer = (sp) => {
 		setEditingSubProject(sp);
 		setSubParentProjectId(sp.projectId);
-		setSubCodeInput(sp.subProjectCode);
 		setSubNameInput(sp.subProjectName);
 		setSubStatusInput(sp.status);
 		setSubProgressInput(sp.progress);
@@ -19815,16 +20414,12 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 		if (editingSubProject) {
 			const clampedProgress = Math.max(0, Math.min(100, Number(subProgressInput) || 0));
 			requestConfirmation({
-				title: `Update Sub-Project — ${editingSubProject.subProjectCode}`,
-				description: `Save updates for ${editingSubProject.subProjectCode} (${subNameInput.trim()}).`,
+				title: `Update Sub-Project — ${subNameInput.trim()}`,
+				description: `Save updates for Sub-Project "${subNameInput.trim()}".`,
 				sheetName: SHEET_NAMES.SUB_PROJECTS,
 				details: [
 					{
-						label: "Sub-Project Code",
-						value: editingSubProject.subProjectCode
-					},
-					{
-						label: "Scope Name",
+						label: "Sub-Project Name",
 						value: subNameInput.trim()
 					},
 					{
@@ -19856,24 +20451,12 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 		} else {
 			const parent = projects.find((p) => p.projectId === subParentProjectId);
 			if (!parent) {
-				setSubFormError("Parent Main Project is required.");
-				return;
-			}
-			const cleanSuffix = subCodeInput.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, "");
-			if (!cleanSuffix) {
-				setSubFormError("Sub-Project Code / Suffix is required (e.g. LabMat, Civil, MEPF).");
-				return;
-			}
-			const fullSubCode = cleanSuffix.startsWith(parent.mainProjectCode) ? cleanSuffix : `${parent.mainProjectCode}-${cleanSuffix}`;
-			if (subProjects.some((sp) => sp.subProjectCode.toUpperCase() === fullSubCode.toUpperCase())) {
-				setSubFormError(`Sub-Project Code "${fullSubCode}" already exists in the ledger.`);
+				setSubFormError("Parent Project is required.");
 				return;
 			}
 			const newSubPayload = {
 				subProjectId: `SUB-${String(nextSubProjectBaseNum).padStart(4, "0")}`,
 				projectId: parent.projectId,
-				mainProjectCode: parent.mainProjectCode,
-				subProjectCode: fullSubCode,
 				subProjectName: subNameInput.trim(),
 				status: AUTO_CREATION_STATUS,
 				progress: 0,
@@ -19881,27 +20464,16 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 				remarks: subRemarksInput.trim()
 			};
 			requestConfirmation({
-				title: `Add Sub-Project — ${fullSubCode}`,
-				description: `Link new Sub-Project ${fullSubCode} under ${parent.mainProjectCode}.`,
+				title: `Add Sub-Project — ${newSubPayload.subProjectName}`,
+				description: `Link new Sub-Project "${newSubPayload.subProjectName}" under "${parent.projectName}".`,
 				sheetName: SHEET_NAMES.SUB_PROJECTS,
-				details: [
-					{
-						label: "Sub-Project ID",
-						value: newSubPayload.subProjectId
-					},
-					{
-						label: "Sub-Project Code",
-						value: newSubPayload.subProjectCode
-					},
-					{
-						label: "Scope Name",
-						value: newSubPayload.subProjectName
-					},
-					{
-						label: "Parent Project",
-						value: parent.mainProjectCode
-					}
-				],
+				details: [{
+					label: "Sub-Project Name",
+					value: newSubPayload.subProjectName
+				}, {
+					label: "Parent Project",
+					value: parent.projectName
+				}],
 				confirmLabel: "Add Sub-Project",
 				onConfirm: async () => {
 					await onAddSubProjectToExisting(newSubPayload);
@@ -19913,8 +20485,8 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 	const handleRequestDeleteSubProject = (sp) => {
 		const linked = contractsBySubProject[sp.subProjectId]?.count || 0;
 		requestConfirmation({
-			title: `Delete Sub-Project — ${sp.subProjectCode}`,
-			description: linked > 0 ? `Sub-Project ${sp.subProjectCode} has ${linked} linked Contract(s) and cannot be deleted until those contracts are removed.` : `Permanently delete Sub-Project "${sp.subProjectName}" (${sp.subProjectCode}).`,
+			title: `Delete Sub-Project — ${sp.subProjectName}`,
+			description: linked > 0 ? `Sub-Project "${sp.subProjectName}" has ${linked} linked Contract(s) and cannot be deleted until those contracts are removed.` : `Permanently delete Sub-Project "${sp.subProjectName}" (${sp.subProjectId}).`,
 			sheetName: SHEET_NAMES.SUB_PROJECTS,
 			details: [
 				{
@@ -19922,8 +20494,8 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 					value: sp.subProjectId
 				},
 				{
-					label: "Sub-Project Code",
-					value: sp.subProjectCode
+					label: "Scope Name",
+					value: sp.subProjectName
 				},
 				{
 					label: "Linked Contracts",
@@ -19942,7 +20514,7 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 		const q = subSearchQuery.trim().toLowerCase();
 		if (!q) return allSubs;
 		return allSubs.filter((sp) => [
-			sp.subProjectCode,
+			sp.subProjectId,
 			sp.subProjectName,
 			sp.status,
 			sp.remarks
@@ -19993,7 +20565,7 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 								type: "text",
 								value: searchQuery,
 								onChange: (e) => setSearchQuery(e.target.value),
-								placeholder: "Search projects by code, name, site, or unit...",
+								placeholder: "Search projects by ID, name, site, or unit...",
 								className: "w-full rounded-lg border border-slate-300 bg-white pl-9 pr-3 py-2 text-sm text-slate-900 focus:border-slate-900 focus:outline-none"
 							})]
 						}),
@@ -20062,18 +20634,9 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 									className: "px-4 py-3",
 									children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 										type: "button",
-										onClick: () => toggleProjectSort("code"),
-										className: "inline-flex items-center gap-1 hover:text-slate-900",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Project Code" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
-									})
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
-									className: "px-4 py-3",
-									children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-										type: "button",
 										onClick: () => toggleProjectSort("name"),
 										className: "inline-flex items-center gap-1 hover:text-slate-900",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Project Name / Unit" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Project Name" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
 									})
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
@@ -20082,12 +20645,35 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 										type: "button",
 										onClick: () => toggleProjectSort("site"),
 										className: "inline-flex items-center gap-1 hover:text-slate-900",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Site & Developer" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Site" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
 									})
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
 									className: "px-4 py-3",
-									children: "Type"
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+										type: "button",
+										onClick: () => toggleProjectSort("developer"),
+										className: "inline-flex items-center gap-1 hover:text-slate-900",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Developer" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
+									})
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "px-4 py-3",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+										type: "button",
+										onClick: () => toggleProjectSort("type"),
+										className: "inline-flex items-center gap-1 hover:text-slate-900",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Type" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
+									})
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "px-4 py-3 text-right",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+										type: "button",
+										onClick: () => toggleProjectSort("tcp"),
+										className: "inline-flex items-center gap-1 hover:text-slate-900",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Awarded TCP" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
+									})
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
 									className: "px-4 py-3",
@@ -20104,16 +20690,7 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 										type: "button",
 										onClick: () => toggleProjectSort("subs"),
 										className: "inline-flex items-center gap-1 hover:text-slate-900",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Sub-Projects" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
-									})
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
-									className: "px-4 py-3 text-right",
-									children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-										type: "button",
-										onClick: () => toggleProjectSort("tcp"),
-										className: "inline-flex items-center gap-1 hover:text-slate-900",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Awarded TCP" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Sub Projects" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
 									})
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
@@ -20133,69 +20710,34 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 						}) }) : paginatedProjects.map((proj) => {
 							const subCount = (subProjectsByProject[proj.projectId] || []).length;
 							const tcpStat = tcpStatsByProject[proj.projectId];
+							const resolvedSite = sitesByCode.get(proj.siteCode);
+							const fullSiteName = resolvedSite?.siteName || proj.siteName || proj.siteCode || "—";
+							const resolvedDeveloper = proj.developer || resolvedSite?.developer || "—";
+							const fullTypeName = proj.typeName || projectTypesByCode.get(proj.typeCode)?.typeName || proj.typeCode || "—";
 							return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
-									className: "px-4 py-3 whitespace-nowrap",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "px-4 py-3",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 										type: "button",
 										onClick: () => {
 											setOpenedProjectId(proj.projectId);
 											setSubSearchQuery("");
 										},
-										className: "font-mono text-xs font-bold text-blue-700 hover:underline text-left",
-										children: proj.mainProjectCode
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-										className: "font-mono text-[11px] text-slate-500",
-										children: proj.projectId
-									})]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
-									className: "px-4 py-3",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-										className: "font-semibold text-slate-900",
-										children: proj.projectName || proj.unitIdentifier
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-										className: "text-xs text-slate-500 font-mono",
-										children: ["Unit: ", proj.unitIdentifier]
-									})]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
-									className: "px-4 py-3",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-										className: "font-medium text-slate-900",
-										children: [
-											proj.siteCode,
-											" — ",
-											proj.siteName
-										]
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-										className: "text-xs text-slate-500",
-										children: proj.developer || "—"
-									})]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
-									className: "px-4 py-3 whitespace-nowrap",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-										className: "font-mono text-xs font-semibold text-slate-800",
-										children: proj.typeCode
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-										className: "text-xs text-slate-500",
-										children: proj.typeName
-									})]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-									className: "px-4 py-3 whitespace-nowrap",
-									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-										className: `inline-block rounded px-2 py-0.5 text-xs font-semibold ${getStatusBadgeClass(proj.status)}`,
-										children: proj.status
+										className: "font-semibold text-slate-900 hover:text-blue-700 hover:underline text-left",
+										children: proj.projectName || proj.unitIdentifier || "—"
 									})
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-									className: "px-4 py-3 text-center whitespace-nowrap",
-									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-										className: "inline-flex items-center justify-center rounded-md border border-slate-300 bg-slate-100 px-2.5 py-0.5 font-mono text-xs font-bold text-slate-800 tabular-nums",
-										children: subCount
-									})
+									className: "px-4 py-3 text-slate-800",
+									children: fullSiteName
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "px-4 py-3 text-slate-700",
+									children: resolvedDeveloper
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "px-4 py-3 text-slate-800",
+									children: fullTypeName
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
 									className: "px-4 py-3 text-right font-mono text-xs tabular-nums whitespace-nowrap",
@@ -20212,6 +20754,20 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 									})]
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "px-4 py-3 whitespace-nowrap",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: `inline-block rounded px-2 py-0.5 text-xs font-semibold ${getStatusBadgeClass(proj.status)}`,
+										children: proj.status
+									})
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "px-4 py-3 text-center whitespace-nowrap",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: "font-mono text-xs font-bold text-slate-800 tabular-nums",
+										children: subCount
+									})
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
 									className: "px-4 py-3 text-right whitespace-nowrap",
 									children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 										className: "inline-flex items-center gap-1.5",
@@ -20224,6 +20780,13 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 												},
 												className: "inline-flex items-center gap-1.5 rounded-md bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 transition-colors",
 												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FolderOpen, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Open Project" })]
+											}),
+											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+												type: "button",
+												onClick: () => onOpenProjectLedger(proj.projectId),
+												title: "Open Printable Project Ledger",
+												className: "inline-flex items-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 hover:bg-slate-100 transition-colors",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FileSpreadsheet, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Ledger" })]
 											}),
 											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 												type: "button",
@@ -20316,20 +20879,13 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 											className: "flex items-center justify-between gap-2 rounded-lg border border-slate-300 bg-slate-50 px-3 py-2 text-left text-xs font-semibold text-slate-900 hover:bg-slate-100 min-w-[240px] sm:min-w-[340px] max-w-[460px]",
 											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 												className: "truncate",
-												children: [
-													/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-														className: "font-mono font-bold text-blue-700",
-														children: openedProject.mainProjectCode
-													}),
-													/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-														className: "mx-1.5 text-slate-400",
-														children: "—"
-													}),
-													/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-														className: "text-slate-800",
-														children: openedProject.projectName
-													})
-												]
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+													className: "font-semibold text-slate-900",
+													children: openedProject.projectName
+												}), openedProject.siteName && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+													className: "ml-1.5 text-slate-500 font-normal",
+													children: ["· ", openedProject.siteName]
+												})]
 											}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 												className: "flex items-center gap-1.5 shrink-0",
 												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
@@ -20364,7 +20920,7 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 														autoFocus: true,
 														value: projectDropdownSearch,
 														onChange: (e) => setProjectDropdownSearch(e.target.value),
-														placeholder: "Search project code, name, site, or unit...",
+														placeholder: "Search project name, site, developer, or type...",
 														className: "w-full rounded-lg border border-slate-300 bg-white pl-8 pr-3 py-1.5 text-xs text-slate-900 focus:border-slate-900 focus:outline-none"
 													})]
 												})
@@ -20389,22 +20945,21 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 																className: "flex items-center gap-2",
 																children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-																	className: "font-mono font-bold text-slate-900",
-																	children: p.mainProjectCode
+																	className: "font-semibold text-slate-900 truncate",
+																	children: p.projectName
 																}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-																	className: `rounded px-1.5 py-0.5 text-[10px] font-semibold ${getStatusBadgeClass(p.status)}`,
+																	className: `rounded px-1.5 py-0.5 text-[10px] font-semibold shrink-0 ${getStatusBadgeClass(p.status)}`,
 																	children: p.status
 																})]
 															}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-																className: "mt-0.5 text-slate-700 truncate",
+																className: "mt-0.5 text-slate-500 truncate",
 																children: [
-																	p.projectName,
+																	p.siteName || p.siteCode,
 																	" · ",
-																	p.siteCode,
-																	" (",
 																	sCount,
 																	" ",
-																	"sub-projects)"
+																	"sub-project",
+																	sCount === 1 ? "" : "s"
 																]
 															})]
 														}), isCurrent && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Check, { className: "h-4 w-4 text-blue-600 shrink-0" })]
@@ -20434,59 +20989,42 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 							className: "flex flex-col sm:flex-row sm:items-start justify-between gap-4",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								className: "min-w-0",
-								children: [
-									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-										className: "flex flex-wrap items-center gap-2",
-										children: [
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-												className: "font-mono text-xs font-bold text-slate-600",
-												children: openedProject.projectId
-											}),
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-												className: "text-slate-300",
-												children: "·"
-											}),
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-												className: `rounded px-2 py-0.5 text-xs font-semibold ${getStatusBadgeClass(openedProject.status)}`,
-												children: openedProject.status
-											})
-										]
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h2", {
-										className: "mt-1 text-lg font-bold text-slate-900",
-										children: [
-											openedProject.mainProjectCode,
-											" — ",
-											openedProject.projectName
-										]
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-										className: "mt-1 text-xs text-slate-600",
-										children: [
-											"Site: ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: openedProject.siteName }),
-											" (",
-											openedProject.siteCode,
-											") · Developer:",
-											" ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: openedProject.developer || "—" }),
-											" · Type:",
-											" ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("strong", { children: [
-												openedProject.typeCode,
-												" (",
-												openedProject.typeName,
-												")"
-											] }),
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex flex-wrap items-center gap-2.5",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+										className: "text-lg font-bold text-slate-900",
+										children: openedProject.projectName
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+										className: `rounded px-2 py-0.5 text-xs font-semibold ${getStatusBadgeClass(openedProject.status)}`,
+										children: openedProject.status
+									})]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+									className: "mt-1 text-xs text-slate-600",
+									children: [
+										"Site: ",
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: openedProject.siteName }),
+										" · Developer:",
+										" ",
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: openedProject.developer || "—" }),
+										" · Type:",
+										" ",
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: openedProject.typeName || openedProject.typeCode }),
+										openedProject.unitIdentifier ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
 											" ",
 											"· Unit: ",
 											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: openedProject.unitIdentifier })
-										]
-									})
-								]
+										] }) : null
+									]
+								})]
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								className: "flex flex-wrap items-center gap-2 shrink-0",
 								children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+										type: "button",
+										onClick: () => onOpenProjectLedger(openedProject.projectId),
+										className: "inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 transition-colors",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FileSpreadsheet, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Open Ledger" })]
+									}),
 									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 										type: "button",
 										onClick: () => printProjectDetailsAttachment({
@@ -20616,7 +21154,7 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 										children: [
 											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
 												className: "px-4 py-2.5",
-												children: "Sub-Project Code & Scope"
+												children: "Sub-Project Name"
 											}),
 											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
 												className: "px-4 py-2.5",
@@ -20641,8 +21179,9 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 										children: [
 											"No sub-projects under",
 											" ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: openedProject.mainProjectCode }),
-											" yet. Click ",
+											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: openedProject.projectName }),
+											" yet. Click",
+											" ",
 											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Add Sub-Project" }),
 											" on the top left to add a work package."
 										]
@@ -20651,20 +21190,13 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 										return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
 											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
 												className: "px-4 py-3",
-												children: [
-													/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-														className: "font-mono text-xs font-bold text-slate-900",
-														children: sp.subProjectCode
-													}),
-													/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-														className: "text-sm font-medium text-slate-800",
-														children: sp.subProjectName
-													}),
-													sp.remarks && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-														className: "text-xs text-slate-500 mt-0.5",
-														children: sp.remarks
-													})
-												]
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+													className: "text-sm font-semibold text-slate-900",
+													children: sp.subProjectName
+												}), sp.remarks && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+													className: "text-xs text-slate-500 mt-0.5",
+													children: sp.remarks
+												})]
 											}),
 											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
 												className: "px-4 py-3 whitespace-nowrap",
@@ -20800,20 +21332,21 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 										children: [
 											"No contracts awarded under",
 											" ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: openedProject.mainProjectCode }),
+											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: openedProject.projectName }),
 											" yet."
 										]
 									}) }) : openedProjectContracts.map((c) => {
 										const r = contractRollups[c.contractId];
+										const subName = subProjectsById.get(c.subProjectId)?.subProjectName || c.subProjectName || "Sub-Project";
 										return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
 											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
 												className: "px-4 py-3",
 												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-													className: "font-mono font-bold text-slate-900",
-													children: c.subProjectCode
-												}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-													className: "text-slate-600",
-													children: c.remarks || c.subProjectName
+													className: "font-semibold text-slate-900",
+													children: subName
+												}), c.remarks && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+													className: "text-slate-500 mt-0.5",
+													children: c.remarks
 												})]
 											}),
 											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
@@ -20898,64 +21431,67 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 										children: [
 											"No payment records recorded for",
 											" ",
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: openedProject.mainProjectCode }),
+											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: openedProject.projectName }),
 											" yet."
 										]
-									}) }) : openedProjectPayments.map((p) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
-										className: p.paymentStatus === "CANCELLED" ? "opacity-55" : "",
-										children: [
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-												className: "px-4 py-2.5 font-mono whitespace-nowrap",
-												children: formatDisplayDate(p.cvDate || p.rfpDate)
-											}),
-											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
-												className: "px-4 py-2.5 font-mono whitespace-nowrap",
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-													className: "font-bold text-slate-900",
-													children: ["RFP ", p.rfpNumber || p.paymentId]
-												}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-													className: "text-slate-500",
-													children: ["CV: ", p.cvNumber || "Pending"]
-												})]
-											}),
-											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
-												className: "px-4 py-2.5",
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-													className: "font-mono font-semibold text-slate-800",
-													children: p.subProjectCode
-												}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-													className: "text-slate-600",
-													children: [
-														p.rfpPayee || p.contractorName,
-														" · ",
-														p.billingType
-													]
-												})]
-											}),
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-												className: "px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap",
-												children: formatCurrency(p.rfpAmount)
-											}),
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-												className: "px-4 py-2.5 text-right font-mono text-slate-600 tabular-nums whitespace-nowrap",
-												children: formatCurrency(p.withheldAmount)
-											}),
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-												className: "px-4 py-2.5 text-right font-mono font-bold text-blue-700 tabular-nums whitespace-nowrap",
-												children: formatCurrency(p.chequeAmount)
-											}),
-											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
-												className: "px-4 py-2.5 whitespace-nowrap",
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-													className: "font-semibold text-slate-800",
-													children: PAYMENT_STAGE_STATUS_LABELS[p.paymentStatus]
-												}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-													className: "font-mono text-slate-500",
-													children: p.receiptNumber ? `${p.receiptType || "OR"} #${p.receiptNumber}` : "No receipt yet"
-												})]
-											})
-										]
-									}, p.paymentId)) })]
+									}) }) : openedProjectPayments.map((p) => {
+										const resolvedSub = subProjectsById.get(p.subProjectId);
+										return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
+											className: p.paymentStatus === "CANCELLED" ? "opacity-55" : "",
+											children: [
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+													className: "px-4 py-2.5 font-mono whitespace-nowrap",
+													children: formatDisplayDate(p.cvDate || p.rfpDate)
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
+													className: "px-4 py-2.5 font-mono whitespace-nowrap",
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+														className: "font-bold text-slate-900",
+														children: ["RFP ", p.rfpNumber || p.paymentId]
+													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+														className: "text-slate-500",
+														children: ["CV: ", p.cvNumber || "Pending"]
+													})]
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
+													className: "px-4 py-2.5",
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+														className: "font-semibold text-slate-900",
+														children: resolvedSub?.subProjectName || "Sub-Project"
+													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+														className: "text-slate-500",
+														children: [
+															p.rfpPayee || p.contractorName,
+															" · ",
+															p.billingType
+														]
+													})]
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+													className: "px-4 py-2.5 text-right font-mono tabular-nums whitespace-nowrap",
+													children: formatCurrency(p.rfpAmount)
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+													className: "px-4 py-2.5 text-right font-mono text-slate-600 tabular-nums whitespace-nowrap",
+													children: formatCurrency(p.withheldAmount)
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+													className: "px-4 py-2.5 text-right font-mono font-bold text-blue-700 tabular-nums whitespace-nowrap",
+													children: formatCurrency(p.chequeAmount)
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
+													className: "px-4 py-2.5 whitespace-nowrap",
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+														className: "font-semibold text-slate-800",
+														children: PAYMENT_STAGE_STATUS_LABELS[p.paymentStatus]
+													}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+														className: "font-mono text-slate-500",
+														children: p.receiptNumber ? `${p.receiptType || "OR"} #${p.receiptNumber}` : "No receipt yet"
+													})]
+												})
+											]
+										}, p.paymentId);
+									}) })]
 								})
 							})
 						]
@@ -20964,8 +21500,8 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FormDrawerModal, {
 				isOpen: isCreateDrawerOpen,
-				title: `New Main Project (${nextProjectId})`,
-				subtitle: "Step 1: Define Site, Type, and Unit Identifier. Step 2: Add optional initial work packages (Sub-Projects).",
+				title: `New Project (${nextProjectId})`,
+				subtitle: "Step 1: Define Site, Type, and Project Name. Step 2: Add optional initial work packages (Sub-Projects).",
 				size: "xl",
 				onClose: () => setIsCreateDrawerOpen(false),
 				children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("form", {
@@ -20980,17 +21516,13 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 							className: "rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 flex flex-wrap items-center justify-between gap-2",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 								className: "text-[11px] font-semibold uppercase tracking-wide text-slate-500",
-								children: "Generated Main Project Code"
+								children: "Assigned Project ID"
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 								className: "mt-0.5 font-mono text-base font-bold text-slate-900",
-								children: assembledMainCode
-							})] }), duplicateMainProject && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-								className: "text-xs font-semibold text-red-600",
-								children: [
-									"Already exists (",
-									duplicateMainProject.projectId,
-									")"
-								]
+								children: nextProjectId
+							})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+								className: "text-xs text-slate-500",
+								children: "Unique primary identifier used across Sub-Projects, Contracts, and Payments"
 							})]
 						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -21054,10 +21586,14 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 								})] }),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 									className: "block text-xs font-semibold text-slate-700 mb-1",
-									children: ["Unit / Lot ID ", /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-										className: "text-red-500",
-										children: "*"
-									})]
+									children: [
+										"Unit / Lot Reference",
+										" ",
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "font-normal text-slate-400",
+											children: "(Optional)"
+										})
+									]
 								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
 									type: "text",
 									value: unitIdentifier,
@@ -21096,7 +21632,7 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 										children: "Initial Sub-Projects (Work Packages)"
 									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 										className: "text-xs text-slate-500",
-										children: "Add one or more sub-projects now, or leave blank and add them later."
+										children: "Each work package automatically receives its own unique Sub-Project ID (SUB-XXXX)."
 									})] })]
 								})
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
@@ -21106,7 +21642,16 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 									children: [
 										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 											className: "flex items-center justify-between text-xs font-semibold text-slate-600",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: ["Sub-Project #", idx + 1] }), subDrafts.length > 1 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+												"Sub-Project #",
+												idx + 1,
+												" ·",
+												" ",
+												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+													className: "font-mono text-slate-500",
+													children: ["SUB-", String(nextSubProjectBaseNum + idx).padStart(4, "0")]
+												})
+											] }), subDrafts.length > 1 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 												type: "button",
 												onClick: () => setSubDrafts((prev) => prev.filter((d) => d.id !== draft.id)),
 												className: "text-red-600 hover:underline",
@@ -21117,15 +21662,6 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 											className: "grid grid-cols-1 sm:grid-cols-3 gap-2.5",
 											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
 												type: "text",
-												value: draft.subProjectCode,
-												onChange: (e) => setSubDrafts((prev) => prev.map((d) => d.id === draft.id ? {
-													...d,
-													subProjectCode: e.target.value
-												} : d)),
-												placeholder: "Suffix e.g. LabMat",
-												className: "rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900"
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-												type: "text",
 												value: draft.subProjectName,
 												onChange: (e) => setSubDrafts((prev) => prev.map((d) => d.id === draft.id ? {
 													...d,
@@ -21133,11 +21669,7 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 												} : d)),
 												placeholder: "Scope Name e.g. Labor & Materials",
 												className: "rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 sm:col-span-2"
-											})]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "grid grid-cols-1 sm:grid-cols-3 gap-2.5",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
 												type: "date",
 												value: draft.targetDate,
 												onChange: (e) => setSubDrafts((prev) => prev.map((d) => d.id === draft.id ? {
@@ -21145,17 +21677,18 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 													targetDate: e.target.value
 												} : d)),
 												className: "rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-												type: "text",
-												value: draft.remarks,
-												onChange: (e) => setSubDrafts((prev) => prev.map((d) => d.id === draft.id ? {
-													...d,
-													remarks: e.target.value
-												} : d)),
-												placeholder: "Optional remarks",
-												className: "rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 sm:col-span-2"
 											})]
-										})
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+											type: "text",
+											value: draft.remarks,
+											onChange: (e) => setSubDrafts((prev) => prev.map((d) => d.id === draft.id ? {
+												...d,
+												remarks: e.target.value
+											} : d)),
+											placeholder: "Optional remarks",
+											className: "w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+										}) })
 									]
 								}, draft.id))
 							})]
@@ -21169,7 +21702,6 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 								children: "Cancel"
 							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 								type: "submit",
-								disabled: Boolean(duplicateMainProject),
 								className: "rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50",
 								children: "Review & Create Project"
 							})]
@@ -21179,7 +21711,7 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FormDrawerModal, {
 				isOpen: Boolean(editingMainProject),
-				title: editingMainProject ? `Edit Project — ${editingMainProject.mainProjectCode}` : "Edit Project",
+				title: editingMainProject ? `Edit Project — ${editingMainProject.projectId}` : "Edit Project",
 				subtitle: "Update the project name or lifecycle status.",
 				size: "md",
 				onClose: () => setEditingMainProject(null),
@@ -21226,8 +21758,8 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FormDrawerModal, {
 				isOpen: isSubDrawerOpen,
-				title: editingSubProject ? `Edit Sub-Project — ${editingSubProject.subProjectCode}` : "Add Sub-Project Work Package",
-				subtitle: editingSubProject ? "Update scope name, progress percentage, status, target date, or remarks." : "Link a new work package under the selected Main Project.",
+				title: editingSubProject ? `Edit Sub-Project — ${editingSubProject.subProjectId}` : `Add Sub-Project (SUB-${String(nextSubProjectBaseNum).padStart(4, "0")})`,
+				subtitle: editingSubProject ? "Update scope name, progress percentage, status, target date, or remarks." : `Link a new work package under Project ${subParentProjectId}.`,
 				size: "md",
 				onClose: () => {
 					setIsSubDrawerOpen(false);
@@ -21241,23 +21773,24 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 							className: "flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2.5 text-xs text-red-800",
 							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleAlert, { className: "h-4 w-4 text-red-600 shrink-0 mt-0.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: subFormError })]
 						}),
-						!editingSubProject && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
-							className: "block text-xs font-semibold text-slate-700 mb-1",
+						!editingSubProject && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600",
 							children: [
-								"Sub-Project Suffix / Code",
+								"Assigned ID:",
 								" ",
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "text-red-500",
-									children: "*"
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("strong", {
+									className: "font-mono text-slate-900",
+									children: ["SUB-", String(nextSubProjectBaseNum).padStart(4, "0")]
+								}),
+								" ",
+								"· Parent:",
+								" ",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+									className: "font-mono text-slate-900",
+									children: subParentProjectId
 								})
 							]
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
-							type: "text",
-							value: subCodeInput,
-							onChange: (e) => setSubCodeInput(e.target.value),
-							placeholder: "e.g. LabMat, Civil, MEPF, SD",
-							className: "w-full rounded-lg border border-slate-300 bg-white px-3 py-2 font-mono text-sm text-slate-900"
-						})] }),
+						}),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
 							className: "block text-xs font-semibold text-slate-700 mb-1",
 							children: ["Scope Name ", /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
@@ -21337,7 +21870,7 @@ var ProjectCreationAndList = ({ sites, projectTypes, projects, subProjects, cont
 		]
 	});
 };
-// src/components/PrintableDashboardView.tsx
+// src/components/LedgerReportView.tsx
 var PAPER_DIMENSIONS = {
 	a4: {
 		label: "A4 (210 × 297 mm)",
@@ -21577,13 +22110,17 @@ function buildStandalonePrintCss(params) {
     }
   `;
 }
-var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPayments, contractors, sites, activeUser, onNavigateTab }) => {
+var LedgerReportView = ({ projects, subProjects, contractsTCP, contractPayments, contractors, activeUser, initialProjectId = null, onProjectChange, onNavigateToProjects }) => {
 	const [searchQuery, setSearchQuery] = (0, import_react.useState)("");
-	const [selectedProjectId, setSelectedProjectId] = (0, import_react.useState)("");
-	const [isOverviewOpen, setIsOverviewOpen] = (0, import_react.useState)(true);
+	const [selectedProjectId, setSelectedProjectId] = (0, import_react.useState)(initialProjectId || "");
 	const [isComboOpen, setIsComboOpen] = (0, import_react.useState)(false);
 	const [isPrintModalOpen, setIsPrintModalOpen] = (0, import_react.useState)(false);
 	const comboContainerRef = (0, import_react.useRef)(null);
+	(0, import_react.useEffect)(() => {
+		setSelectedProjectId(initialProjectId || "");
+		setSearchQuery("");
+		setIsComboOpen(false);
+	}, [initialProjectId]);
 	(0, import_react.useEffect)(() => {
 		const handleClickOutside = (event) => {
 			if (comboContainerRef.current && !comboContainerRef.current.contains(event.target)) {
@@ -21605,62 +22142,12 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 	const [showPayments, setShowPayments] = (0, import_react.useState)(true);
 	const [showTaxes, setShowTaxes] = (0, import_react.useState)(true);
 	const contractRollups = (0, import_react.useMemo)(() => computeContractRollups(contractsTCP, contractPayments), [contractsTCP, contractPayments]);
-	const portfolioSummary = (0, import_react.useMemo)(() => computePortfolioSummary(contractsTCP, contractRollups), [contractsTCP, contractRollups]);
-	const operationalMetrics = (0, import_react.useMemo)(() => {
-		let activeProjects = 0;
-		let completedProjects = 0;
-		let delayedProjects = 0;
-		for (const p of projects) if (p.status === "Completed") completedProjects += 1;
-		else if (p.status === "Delayed") delayedProjects += 1;
-		else activeProjects += 1;
-		const todayMs = (/* @__PURE__ */ new Date((/* @__PURE__ */ new Date()).toISOString().slice(0, 10) + "T00:00:00")).getTime();
-		const upcomingTargets = subProjects.filter((sp) => sp.status !== "Completed" && Boolean(sp.targetDate?.trim())).map((sp) => {
-			const parsed = (/* @__PURE__ */ new Date(`${sp.targetDate.slice(0, 10)}T00:00:00`)).getTime();
-			return {
-				subProject: sp,
-				daysDiff: Number.isNaN(parsed) ? 9999 : Math.round((parsed - todayMs) / 864e5)
-			};
-		}).sort((a, b) => a.daysDiff - b.daysDiff).slice(0, 6);
-		const recentUpdates = [...projects.map((p) => ({
-			id: p.projectId,
-			code: p.mainProjectCode,
-			title: p.projectName,
-			kind: "Project",
-			status: p.status,
-			date: p.updatedAt || p.createdAt || "",
-			projectId: p.projectId
-		})), ...subProjects.map((sp) => ({
-			id: sp.subProjectId,
-			code: sp.subProjectCode,
-			title: sp.subProjectName,
-			kind: "Sub-Project",
-			status: `${sp.status} (${sp.progress}%)`,
-			date: sp.updatedAt || sp.targetDate || "",
-			projectId: sp.projectId
-		}))].sort((a, b) => (b.date || "").localeCompare(a.date || "")).slice(0, 6);
-		const recentPayments = contractPayments.filter((p) => p.paymentStatus !== "CANCELLED").sort((a, b) => {
-			const da = a.cvDate || a.rfpDate || a.updatedAt || "";
-			return (b.cvDate || b.rfpDate || b.updatedAt || "").localeCompare(da) || b.paymentId.localeCompare(a.paymentId);
-		}).slice(0, 6);
-		return {
-			totalProjects: projects.length,
-			activeProjects,
-			completedProjects,
-			delayedProjects,
-			upcomingTargets,
-			recentUpdates,
-			recentPayments
-		};
-	}, [
-		projects,
-		subProjects,
-		contractPayments
-	]);
+	const subProjectsById = (0, import_react.useMemo)(() => new Map(subProjects.map((sp) => [sp.subProjectId, sp])), [subProjects]);
 	const filteredProjects = (0, import_react.useMemo)(() => {
 		const q = searchQuery.trim().toLowerCase();
 		if (!q) return projects;
 		return projects.filter((p) => [
-			p.mainProjectCode,
+			p.projectId,
 			p.projectName,
 			p.siteCode,
 			p.siteName,
@@ -21675,11 +22162,12 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 		if (!selectedProjectId) return null;
 		return projects.find((p) => p.projectId === selectedProjectId) || null;
 	}, [projects, selectedProjectId]);
-	const selectedProjectLabel = selectedProject ? `${selectedProject.mainProjectCode} — ${selectedProject.projectName || selectedProject.siteName}` : "";
+	const selectedProjectLabel = selectedProject ? `${selectedProject.projectName || selectedProject.siteName || "Untitled Project"}${selectedProject.siteName ? ` · ${selectedProject.siteName}` : ""}` : "";
 	const handleSelectProject = (projectId) => {
 		setSelectedProjectId(projectId);
 		setSearchQuery("");
 		setIsComboOpen(false);
+		onProjectChange?.(projectId);
 	};
 	const reportData = (0, import_react.useMemo)(() => {
 		if (!selectedProject) return null;
@@ -21719,9 +22207,13 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 			totalRetentionHeld = roundCurrency(totalRetentionHeld + retHeld);
 			totalSafeRelease = roundCurrency(totalSafeRelease + safeRel);
 			totalBalance = roundCurrency(totalBalance + bal);
+			const resolvedContractor = c.contractorName || contractorNameMap.get(c.contractorCode.toUpperCase()) || c.contractorCode;
+			const resolvedSub = subProjectsById.get(c.subProjectId);
 			return {
 				contract: c,
-				contractorDisplay: c.contractorName || contractorNameMap.get(c.contractorCode.toUpperCase()) || c.contractorCode,
+				subProjectId: c.subProjectId,
+				subProjectName: resolvedSub?.subProjectName || c.subProjectName || "",
+				contractorDisplay: resolvedContractor,
 				tcpAmt,
 				paidGross,
 				retHeld,
@@ -21741,6 +22233,7 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 			const parentContract = contractById.get(p.contractId);
 			return {
 				payment: p,
+				subProjectLabel: subProjectsById.get(p.subProjectId)?.subProjectName || parentContract?.subProjectName || "—",
 				payee: parentContract?.contractorName || (parentContract ? contractorNameMap.get(parentContract.contractorCode.toUpperCase()) : "") || p.contractorName || "—"
 			};
 		});
@@ -21755,6 +22248,8 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 			const ewtLabel = bir?.taxMode === "VAT_SEPARATED_LABOR_MAT" ? `${bir.laborEwtPercent}%/${bir.materialEwtPercent}%` : `${bir?.laborEwtPercent ?? cr.contract.withholdingTaxPercent}%`;
 			return {
 				contract: cr.contract,
+				subProjectId: cr.subProjectId,
+				subProjectName: cr.subProjectName,
 				contractorDisplay: cr.contractorDisplay,
 				tcpAmt: cr.tcpAmt,
 				modeShort,
@@ -21799,6 +22294,7 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 	}, [
 		selectedProject,
 		subProjects,
+		subProjectsById,
 		contractsTCP,
 		contractPayments,
 		contractors,
@@ -21848,7 +22344,7 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 			cellPyPx: densityMetrics.cellPyPx,
 			cellPxPx: densityMetrics.cellPxPx
 		});
-		const docTitle = selectedProject ? `SiteTrack Pro — ${selectedProject.mainProjectCode} Financial Ledger` : "SiteTrack Pro — Financial Ledger";
+		const docTitle = selectedProject ? `SiteTrack Pro — ${selectedProject.projectName || selectedProject.siteName} Financial Ledger` : "SiteTrack Pro — Financial Ledger";
 		doc.open();
 		doc.write(`<!doctype html>
 <html lang="en">
@@ -21891,18 +22387,18 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 				className: "st-ledger-table",
 				children: [
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("colgroup", { children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "7%" } }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "9%" } }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "16%" } }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "11%" } }),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "7%" } }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "6%" } }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "11%" } }),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "15%" } }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "14%" } }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "11%" } }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "11%" } }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "11%" } })
 					] }),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Type" }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Sub-Project" }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Scope / Remarks" }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
 							className: "st-col-num",
@@ -21935,11 +22431,8 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 						className: "st-col-center st-col-muted",
 						children: "No active contracts recorded for this project."
 					}) }) : contractRows.map((row) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-							className: "st-col-code",
-							children: project.typeCode
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: row.contract.remarks || row.contract.subProjectName || "—" }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: row.subProjectName || "—" }) }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: row.contract.remarks || "—" }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
 							className: "st-col-num",
 							children: formatNum(row.tcpAmt)
@@ -22018,14 +22511,14 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 				className: "st-ledger-table",
 				children: [
 					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("colgroup", { children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "27%" } }),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "13%" } }),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "26%" } }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "16%" } }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "14%" } }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "36%" } }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "18%" } }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "16%" } })
 					] }),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Sub-Project Code" }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Sub-Project" }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Type" }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Remarks" }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
@@ -22042,12 +22535,9 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 						className: "st-col-center st-col-muted",
 						children: "No TCP awards recorded."
 					}) }) : contractRows.map((row) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-							className: "st-col-code",
-							children: row.contract.subProjectCode || row.contract.contractId
-						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: row.subProjectName || "—" }) }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: row.contract.tcpType }),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: row.contract.remarks || row.contract.subProjectName || "—" }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: row.contract.remarks || "—" }),
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
 							className: "st-col-num",
 							children: formatNum(row.tcpAmt)
@@ -22094,7 +22584,7 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 							" ",
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
 								className: "st-col-code",
-								children: ["LEDGER-", project.mainProjectCode]
+								children: ["LEDGER-", project.projectId]
 							})
 						] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Prepared By:" }),
@@ -22122,16 +22612,15 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "11%" } }),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "14%" } })
 						] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tbody", { children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Project" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Project" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
 								colSpan: 7,
-								className: "st-col-code",
-								children: [project.mainProjectCode, project.projectName ? ` — ${project.projectName}` : ""]
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: project.projectName || project.siteName || "—" })
 							})] }),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Site" }),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
 									className: "st-col-center",
-									children: project.siteCode
+									children: [project.siteCode, project.siteName ? ` — ${project.siteName}` : ""]
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Developer" }),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
@@ -22156,9 +22645,9 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 									children: project.status
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Type" }),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
 									className: "st-col-center",
-									children: project.typeCode
+									children: [project.typeCode, project.typeName ? ` (${project.typeName})` : ""]
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Paid Gross" }),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
@@ -22172,7 +22661,7 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 								})
 							] }),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Description" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Unit / Lot" }),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
 									colSpan: 3,
 									children: project.unitIdentifier || project.projectName || "—"
@@ -22219,7 +22708,7 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 									children: formatNum(totals.totalWithheld)
 								})
 							] }),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Scope Items" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Sub-Projects" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
 								colSpan: 7,
 								children: reportData.remarksSummary || "—"
 							})] })
@@ -22245,17 +22734,17 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 						className: "st-ledger-table",
 						children: [
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("colgroup", { children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "14%" } }),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "18%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "13%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "20%" } }),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "12%" } }),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "11%" } }),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "11%" } }),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "16%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "10%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "10%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "17%" } }),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "18%" } })
 							] }),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "RFP No." }),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Sub-Project Code" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Sub-Project" }),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
 									className: "st-col-num",
 									children: "RFP Amount"
@@ -22275,15 +22764,12 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 								colSpan: 7,
 								className: "st-col-center st-col-muted",
 								children: "No active payment requests (RFPs) recorded."
-							}) }) : rfpRows.map(({ payment, payee }) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
+							}) }) : rfpRows.map(({ payment, subProjectLabel, payee }) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
 									className: "st-col-code",
 									children: payment.rfpNumber || payment.paymentId
 								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-									className: "st-col-code",
-									children: payment.subProjectCode
-								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: subProjectLabel }),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
 									className: "st-col-num",
 									children: formatNum(payment.rfpAmount)
@@ -22485,10 +22971,7 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 								className: "st-col-center st-col-muted",
 								children: "No withholding tax obligations recorded for this project."
 							}) }) : taxRows.map((t) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-									className: "st-col-code",
-									children: t.contract.subProjectCode
-								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: t.subProjectName || "—" }) }),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: t.contractorDisplay }),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
 									className: "st-col-num",
@@ -22550,7 +23033,7 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 					className: "st-print-footer",
 					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
 						"SiteTrack Pro · Project Ledger (",
-						project.mainProjectCode,
+						project.projectName || project.siteName,
 						")"
 					] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
 						"Prepared by ",
@@ -22566,370 +23049,6 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: "space-y-5",
 		children: [
-			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: "no-print rounded-xl border border-slate-200 bg-white overflow-hidden",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-					type: "button",
-					onClick: () => setIsOverviewOpen((prev) => !prev),
-					"aria-expanded": isOverviewOpen,
-					className: "st-hover-row w-full flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-left transition-colors",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex flex-wrap items-center gap-x-3 gap-y-1 min-w-0",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-							className: "inline-flex items-center gap-2 text-sm font-bold text-slate-900",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FolderKanban, { className: "h-4 w-4 text-slate-500 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Portfolio Overview & Activity" })]
-						}), !isOverviewOpen && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-							className: "text-xs text-slate-500 tabular-nums",
-							children: [
-								operationalMetrics.totalProjects,
-								" projects ·",
-								" ",
-								formatCurrency(portfolioSummary.totalActiveTCP),
-								" TCP ·",
-								" ",
-								formatCurrency(portfolioSummary.totalRemainingBalance),
-								" balance"
-							]
-						})]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-						className: "inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 shrink-0",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: isOverviewOpen ? "Collapse" : "Expand" }), isOverviewOpen ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChevronUp, { className: "h-4 w-4" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChevronDown, { className: "h-4 w-4" })]
-					})]
-				}), isOverviewOpen && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "border-t border-slate-200 p-4 space-y-4",
-					children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "grid grid-cols-2 lg:grid-cols-4 gap-3.5",
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-									type: "button",
-									onClick: () => onNavigateTab("projects"),
-									className: "text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-slate-300 transition-colors",
-									children: [
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center justify-between text-xs font-medium text-slate-500",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Total Projects" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(FolderKanban, { className: "h-3.5 w-3.5 text-slate-400" })]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "mt-1.5 text-xl font-bold tracking-tight text-slate-900 tabular-nums",
-											children: operationalMetrics.totalProjects
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "mt-1 text-xs text-slate-500",
-											children: [
-												subProjects.length,
-												" sub-projects · ",
-												sites.length,
-												" sites"
-											]
-										})
-									]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-									type: "button",
-									onClick: () => onNavigateTab("projects"),
-									className: "text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-slate-300 transition-colors",
-									children: [
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center justify-between text-xs font-medium text-slate-500",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Active Projects" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Clock, { className: "h-3.5 w-3.5 text-blue-600" })]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "mt-1.5 text-xl font-bold tracking-tight text-blue-700 tabular-nums",
-											children: operationalMetrics.activeProjects
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "mt-1 text-xs text-slate-500",
-											children: "Started, In Progress, or Under Review"
-										})
-									]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-									type: "button",
-									onClick: () => onNavigateTab("projects"),
-									className: "text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-slate-300 transition-colors",
-									children: [
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center justify-between text-xs font-medium text-slate-500",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Completed Projects" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, { className: "h-3.5 w-3.5 text-emerald-600" })]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "mt-1.5 text-xl font-bold tracking-tight text-emerald-700 tabular-nums",
-											children: operationalMetrics.completedProjects
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "mt-1 text-xs text-slate-500",
-											children: operationalMetrics.totalProjects > 0 ? `${Math.round(operationalMetrics.completedProjects / operationalMetrics.totalProjects * 100)}% portfolio completion` : "No projects recorded"
-										})
-									]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-									type: "button",
-									onClick: () => onNavigateTab("projects"),
-									className: "text-left rounded-xl border border-slate-200 bg-white p-4 hover:border-slate-300 transition-colors",
-									children: [
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center justify-between text-xs font-medium text-slate-500",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Delayed Projects" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(TriangleAlert, { className: `h-3.5 w-3.5 ${operationalMetrics.delayedProjects > 0 ? "text-red-600" : "text-slate-400"}` })]
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: `mt-1.5 text-xl font-bold tracking-tight tabular-nums ${operationalMetrics.delayedProjects > 0 ? "text-red-700" : "text-slate-900"}`,
-											children: operationalMetrics.delayedProjects
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "mt-1 text-xs text-slate-500",
-											children: operationalMetrics.delayedProjects > 0 ? "Requires schedule follow-up" : "No projects currently flagged delayed"
-										})
-									]
-								})
-							]
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "no-print grid grid-cols-2 lg:grid-cols-4 gap-3.5",
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "rounded-xl border border-slate-200 bg-white p-4",
-									children: [
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "text-xs font-medium text-slate-500",
-											children: "Total Active Contract Value (TCP)"
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "mt-1.5 text-xl font-bold tracking-tight text-slate-900 tabular-nums",
-											children: formatCurrency(portfolioSummary.totalActiveTCP)
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "mt-1 text-xs text-slate-500",
-											children: [
-												contractsTCP.filter((c) => c.contractStatus !== "CANCEL").length,
-												" ",
-												"active contracts · ",
-												contractors.filter((c) => c.active).length,
-												" ",
-												"contractors"
-											]
-										})
-									]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "rounded-xl border border-slate-200 bg-white p-4",
-									children: [
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "text-xs font-medium text-slate-500",
-											children: "Total Payments Made (Gross Settled)"
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "mt-1.5 text-xl font-bold tracking-tight text-emerald-700 tabular-nums",
-											children: formatCurrency(portfolioSummary.totalReceivedGross)
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "mt-1 text-xs text-slate-500",
-											children: ["Net Cheques: ", formatCurrency(portfolioSummary.totalReceivedCheques)]
-										})
-									]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "rounded-xl border border-slate-200 bg-white p-4",
-									children: [
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "text-xs font-medium text-slate-500",
-											children: "Unreleased Retention Holdback"
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "mt-1.5 text-xl font-bold tracking-tight text-amber-700 tabular-nums",
-											children: formatCurrency(portfolioSummary.totalUnreleasedRetention)
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "mt-1 text-xs text-slate-500",
-											children: [
-												"Safe Progress Release:",
-												" ",
-												formatCurrency(portfolioSummary.totalSafeProgressRelease)
-											]
-										})
-									]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "rounded-xl border border-slate-200 bg-white p-4",
-									children: [
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "text-xs font-medium text-slate-500",
-											children: "Outstanding Contract Balance"
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "mt-1.5 text-xl font-bold tracking-tight text-slate-900 tabular-nums",
-											children: formatCurrency(portfolioSummary.totalRemainingBalance)
-										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "mt-1 text-xs text-slate-500",
-											children: ["In-Flight RFPs: ", formatCurrency(portfolioSummary.totalInFlightRFP)]
-										})
-									]
-								})
-							]
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "no-print grid grid-cols-1 lg:grid-cols-3 gap-4",
-							children: [
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-										className: "flex items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-2.5",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center gap-2 text-xs font-bold text-slate-800",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CalendarClock, { className: "h-3.5 w-3.5 text-slate-500" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Upcoming Target Dates" })]
-										}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-											type: "button",
-											onClick: () => onNavigateTab("projects"),
-											className: "text-[11px] font-semibold text-blue-700 hover:underline",
-											children: "View Projects"
-										})]
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-										className: "divide-y divide-slate-200 text-xs flex-1",
-										children: operationalMetrics.upcomingTargets.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "px-4 py-6 text-center text-slate-500",
-											children: "No open sub-project target dates recorded."
-										}) : operationalMetrics.upcomingTargets.map(({ subProject, daysDiff }) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-											type: "button",
-											onClick: () => handleSelectProject(subProject.projectId),
-											className: "st-hover-row w-full px-4 py-2.5 text-left flex items-start justify-between gap-2 transition-colors",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-												className: "min-w-0",
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-													className: "font-mono text-[11px] font-bold text-slate-900 truncate",
-													children: subProject.subProjectCode
-												}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-													className: "text-slate-600 truncate",
-													children: subProject.subProjectName
-												})]
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-												className: "text-right shrink-0",
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-													className: "font-mono text-[11px] font-semibold text-slate-800",
-													children: formatShortDate(subProject.targetDate)
-												}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-													className: `text-[10px] font-semibold ${daysDiff < 0 ? "text-red-700" : daysDiff <= 14 ? "text-amber-700" : "text-slate-500"}`,
-													children: daysDiff < 0 ? `${Math.abs(daysDiff)}d overdue` : daysDiff === 0 ? "Due today" : `In ${daysDiff}d`
-												})]
-											})]
-										}, subProject.subProjectId))
-									})]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-										className: "flex items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-2.5",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center gap-2 text-xs font-bold text-slate-800",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FolderKanban, { className: "h-3.5 w-3.5 text-slate-500" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Recent Project Updates" })]
-										}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-											type: "button",
-											onClick: () => onNavigateTab("projects"),
-											className: "text-[11px] font-semibold text-blue-700 hover:underline",
-											children: "Manage All"
-										})]
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-										className: "divide-y divide-slate-200 text-xs flex-1",
-										children: operationalMetrics.recentUpdates.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "px-4 py-6 text-center text-slate-500",
-											children: "No project updates recorded yet."
-										}) : operationalMetrics.recentUpdates.map((item) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-											type: "button",
-											onClick: () => handleSelectProject(item.projectId),
-											className: "st-hover-row w-full px-4 py-2.5 text-left flex items-start justify-between gap-2 transition-colors",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-												className: "min-w-0",
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-													className: "flex items-center gap-1.5",
-													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-														className: "font-mono text-[11px] font-bold text-slate-900 truncate",
-														children: item.code
-													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-														className: "text-[10px] text-slate-500",
-														children: ["· ", item.kind]
-													})]
-												}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-													className: "text-slate-600 truncate",
-													children: item.title
-												})]
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-												className: "text-right shrink-0",
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-													className: "text-[11px] font-semibold text-slate-800",
-													children: item.status
-												}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-													className: "font-mono text-[10px] text-slate-500",
-													children: formatShortDate(item.date)
-												})]
-											})]
-										}, `${item.kind}-${item.id}`))
-									})]
-								}),
-								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: "rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-										className: "flex items-center justify-between border-b border-slate-200 bg-slate-50 px-4 py-2.5",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-											className: "flex items-center gap-2 text-xs font-bold text-slate-800",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CreditCard, { className: "h-3.5 w-3.5 text-slate-500" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Recent Payment Activities" })]
-										}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-											type: "button",
-											onClick: () => onNavigateTab("contracts"),
-											className: "text-[11px] font-semibold text-blue-700 hover:underline",
-											children: "Payment Ledger"
-										})]
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-										className: "divide-y divide-slate-200 text-xs flex-1",
-										children: operationalMetrics.recentPayments.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-											className: "px-4 py-6 text-center text-slate-500",
-											children: "No payment activities recorded yet."
-										}) : operationalMetrics.recentPayments.map((pay) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-											type: "button",
-											onClick: () => onNavigateTab("contracts"),
-											className: "st-hover-row w-full px-4 py-2.5 text-left flex items-start justify-between gap-2 transition-colors",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-												className: "min-w-0",
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-													className: "font-mono text-[11px] font-bold text-slate-900 truncate",
-													children: [pay.cvNumber ? `CV ${pay.cvNumber}` : `RFP ${pay.rfpNumber}`, /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-														className: "font-normal text-slate-500",
-														children: [
-															" ",
-															"· ",
-															pay.subProjectCode
-														]
-													})]
-												}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-													className: "text-slate-600 truncate",
-													children: [
-														pay.rfpPayee || pay.contractorName,
-														" · ",
-														pay.billingType
-													]
-												})]
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-												className: "text-right shrink-0",
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-													className: "font-mono text-[11px] font-bold text-slate-900 tabular-nums",
-													children: formatCurrency(pay.chequeAmount > 0 ? pay.chequeAmount : pay.rfpAmount)
-												}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-													className: "text-[10px] text-slate-500",
-													children: [
-														PAYMENT_STAGE_STATUS_LABELS[pay.paymentStatus],
-														" ·",
-														" ",
-														formatShortDate(pay.cvDate || pay.rfpDate)
-													]
-												})]
-											})]
-										}, pay.paymentId))
-									})]
-								})
-							]
-						})
-					]
-				})]
-			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "no-print rounded-xl border border-slate-200 bg-white p-4",
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -22962,18 +23081,14 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 										handleSelectProject(filteredProjects[0].projectId);
 									}
 								},
-								placeholder: isComboOpen && selectedProjectLabel ? selectedProjectLabel : "Select or search project by code, name, site, or developer...",
+								placeholder: isComboOpen && selectedProjectLabel ? selectedProjectLabel : "Select or search project by name, site, or developer...",
 								className: "w-full rounded-lg border border-slate-300 bg-white pl-9 pr-16 py-2 text-sm font-medium text-slate-900 placeholder:font-normal placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
 							}),
 							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 								className: "absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-0.5",
 								children: [(selectedProjectId || searchQuery) && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 									type: "button",
-									onClick: () => {
-										setSelectedProjectId("");
-										setSearchQuery("");
-										setIsComboOpen(false);
-									},
+									onClick: () => handleSelectProject(""),
 									"aria-label": "Clear selected project",
 									className: "rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700",
 									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X, { className: "h-3.5 w-3.5" })
@@ -23012,17 +23127,9 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 										className: `st-hover-row w-full px-3.5 py-2.5 text-left flex items-center justify-between gap-3 transition-colors ${isSelected ? "bg-slate-100" : ""}`,
 										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 											className: "min-w-0",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 												className: "text-xs font-semibold text-slate-900 truncate",
-												children: [
-													/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-														className: "font-mono font-bold",
-														children: p.mainProjectCode
-													}),
-													" ",
-													"— ",
-													p.projectName || p.siteName
-												]
+												children: p.projectName || p.siteName || "Untitled Project"
 											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 												className: "text-[11px] text-slate-500 truncate mt-0.5",
 												children: [
@@ -23046,17 +23153,15 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 						className: "inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-50 transition-colors shrink-0",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Printer, { className: "h-4 w-4" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Print / PDF Preview" })]
 					})]
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-3 text-xs text-slate-500",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: selectedProject && reportData ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
-						"Showing complete financial ledger for",
-						" ",
+				}), selectedProject && reportData && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "mt-2 text-xs text-slate-500",
+					children: [
 						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
 							className: "text-slate-900",
-							children: selectedProject.mainProjectCode
+							children: selectedProject.projectName || selectedProject.siteName
 						}),
 						" ",
-						"(",
+						"· ",
 						reportData.contractRows.length,
 						" contracts ·",
 						" ",
@@ -23064,30 +23169,8 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 						" RFPs ·",
 						" ",
 						reportData.releasedPayments.length,
-						" payments)"
-					] }) : "Select or search a project above to display its financial ledger." }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center gap-3",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								onClick: () => onNavigateTab("projects"),
-								className: "inline-flex items-center gap-1 font-medium text-slate-700 hover:text-slate-900",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FolderKanban, { className: "h-3.5 w-3.5" }), "Manage Projects"]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								onClick: () => onNavigateTab("contracts"),
-								className: "inline-flex items-center gap-1 font-medium text-slate-700 hover:text-slate-900",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FileSpreadsheet, { className: "h-3.5 w-3.5" }), "Manage Contracts & Payments"]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								onClick: () => onNavigateTab("sites"),
-								className: "inline-flex items-center gap-1 font-medium text-slate-700 hover:text-slate-900",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Building2, { className: "h-3.5 w-3.5" }), "Sites Directory"]
-							})
-						]
-					})]
+						" payments"
+					]
 				})]
 			}),
 			!reportData ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
@@ -23099,23 +23182,28 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 					}),
 					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 						className: "mt-1 text-xs text-slate-500",
-						children: "Sync your Google Sheet or create a Main Project to view its live financial summary and printable ledger."
+						children: "Sync your Google Sheet or create a Project to generate its printable financial ledger."
 					}),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+					onNavigateToProjects && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 						type: "button",
-						onClick: () => onNavigateTab("projects"),
+						onClick: onNavigateToProjects,
 						className: "mt-4 inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800",
 						children: "Go to Projects"
 					})
 				] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
 					className: "text-sm font-medium text-slate-700",
 					children: "No project selected."
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
 					className: "mt-1 text-xs text-slate-500",
-					children: "Use the searchable project dropdown above to load a project's contracts, RFPs, payments, and printable ledger."
+					children: [
+						"Choose a project from the dropdown above, or click",
+						" ",
+						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Ledger" }),
+						" on any project in the Projects list."
+					]
 				})] })
 			}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-				className: "st-print-screen-wrap rounded-xl border border-slate-200 bg-white p-5 overflow-x-auto",
+				className: "st-print-screen-wrap st-ledger-screen rounded-xl border border-slate-200 bg-white p-5 overflow-x-auto",
 				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 					className: "st-print-screen-inner min-w-[820px]",
 					children: renderLedgerDocument(void 0, false, {
@@ -23299,7 +23387,7 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 							" · 10 mm Margins · White Paper Output"
 						] })
 					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "bg-white shadow-2xl border border-slate-300 shrink-0",
+						className: "st-print-paper-light bg-white shadow-2xl border border-slate-300 shrink-0",
 						style: {
 							width: `${previewPaperWidthMm}mm`,
 							minHeight: `${previewPaperHeightMm}mm`,
@@ -23311,6 +23399,1822 @@ var PrintableDashboardView = ({ projects, subProjects, contractsTCP, contractPay
 							["--print-cell-py"]: `${densityMetrics.cellPyPx}px`,
 							["--print-cell-px"]: `${densityMetrics.cellPxPx}px`
 						})
+					})]
+				})]
+			})
+		]
+	});
+};
+// src/components/Ledger2ReportView.tsx
+var PAPER_SPECS = {
+	a4: {
+		label: "A4 (210 × 297 mm)",
+		cssSize: "A4",
+		widthMm: 210,
+		heightMm: 297
+	},
+	letter: {
+		label: "US Letter (8.5 × 11 in)",
+		cssSize: "letter",
+		widthMm: 215.9,
+		heightMm: 279.4
+	},
+	legal: {
+		label: "US Legal (8.5 × 14 in)",
+		cssSize: "legal",
+		widthMm: 215.9,
+		heightMm: 355.6
+	}
+};
+function getScaleSpec(scale, orientation) {
+	if (scale === "dense") return {
+		fontPx: orientation === "landscape" ? 7.8 : 7,
+		cellPyPx: 2.2,
+		cellPxPx: 3
+	};
+	if (scale === "compact") return {
+		fontPx: orientation === "landscape" ? 8.5 : 7.6,
+		cellPyPx: 3,
+		cellPxPx: 3.5
+	};
+	return {
+		fontPx: orientation === "landscape" ? 9.2 : 8.1,
+		cellPyPx: 4,
+		cellPxPx: 4.5
+	};
+}
+function buildLedger2SheetCss(params) {
+	const { scope, fontPx, cellPyPx, cellPxPx } = params;
+	const s = scope ? `${scope} ` : "";
+	return `
+    ${s}.l2-sheet {
+      width: 100%;
+      max-width: 100%;
+      background: #FFFFFF !important;
+      color: #0F172A !important;
+      font-family: 'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+      font-variant-numeric: tabular-nums;
+      font-size: ${fontPx}px;
+      line-height: 1.35;
+    }
+    ${s}.l2-masthead {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 12px;
+      padding-bottom: 7px;
+      border-bottom: 2px solid #0F172A;
+      box-shadow: 0 3px 0 -2px #FFFFFF, 0 4px 0 -2px #64748B;
+      margin-bottom: 12px;
+    }
+    ${s}.l2-title {
+      font-size: ${Math.min(16, fontPx + 5.5)}px;
+      font-weight: 800;
+      letter-spacing: 0.04em !important;
+      text-transform: uppercase;
+      color: #0F172A !important;
+      margin: 0;
+      line-height: 1.1;
+    }
+    ${s}.l2-subtitle {
+      font-size: ${Math.max(7.5, fontPx - .5)}px;
+      color: #475569 !important;
+      margin-top: 2px;
+    }
+    ${s}.l2-meta {
+      text-align: right;
+      font-size: ${Math.max(7.5, fontPx - .6)}px;
+      color: #334155 !important;
+      line-height: 1.4;
+    }
+    ${s}.l2-recon-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 56%) minmax(0, 42%);
+      gap: 2%;
+      margin-bottom: 13px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid #CBD5E1;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    ${s}.l2-block-heading {
+      font-size: ${Math.max(7.5, fontPx - .6)}px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em !important;
+      color: #475569 !important;
+      border-bottom: 1px solid #0F172A;
+      padding-bottom: 2px;
+      margin: 0 0 6px 0;
+    }
+    ${s}table.l2-kv-table {
+      width: 100%;
+      table-layout: fixed;
+      border-collapse: collapse;
+    }
+    ${s}table.l2-kv-table td {
+      padding: 2.2px 2px;
+      vertical-align: top;
+      font-size: ${fontPx}px;
+      border-bottom: 1px solid #F1F5F9;
+      overflow-wrap: anywhere;
+    }
+    ${s}table.l2-kv-table td.l2-kv-label {
+      width: 30%;
+      color: #475569 !important;
+      font-weight: 600;
+    }
+    ${s}table.l2-kv-table td.l2-kv-value {
+      width: 70%;
+      color: #0F172A !important;
+      font-weight: 500;
+    }
+    ${s}table.l2-eq-table {
+      width: 100%;
+      table-layout: fixed;
+      border-collapse: collapse;
+    }
+    ${s}table.l2-eq-table td {
+      padding: 2.2px 2px;
+      font-size: ${fontPx}px;
+      color: #1E293B !important;
+    }
+    ${s}table.l2-eq-table tr.l2-eq-subtotal td {
+      border-top: 1px solid #94A3B8;
+      font-weight: 700;
+      color: #0F172A !important;
+      padding-top: 3.5px;
+    }
+    ${s}table.l2-eq-table tr.l2-eq-ending td {
+      border-top: 1.5px solid #0F172A;
+      border-bottom: 3px double #0F172A;
+      font-weight: 800;
+      color: #0F172A !important;
+      padding: 4px 2px;
+      background-color: #F8FAFC !important;
+    }
+    ${s}table.l2-eq-table tr.l2-eq-memo td {
+      font-size: ${Math.max(7, fontPx - 1)}px;
+      color: #475569 !important;
+      padding-top: 3px;
+    }
+    ${s}.l2-section {
+      margin-top: 13px;
+    }
+    ${s}.l2-section-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      border-bottom: 1.5px solid #0F172A;
+      padding-bottom: 3px;
+      margin-bottom: 5px;
+      break-after: avoid;
+      page-break-after: avoid;
+    }
+    ${s}.l2-section-title {
+      font-size: ${Math.min(11.5, fontPx + 1.5)}px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em !important;
+      color: #0F172A !important;
+      margin: 0;
+    }
+    ${s}.l2-section-note {
+      font-size: ${Math.max(7, fontPx - 1)}px;
+      color: #64748B !important;
+      margin: 0;
+    }
+    ${s}.l2-account-group {
+      margin-top: 10px;
+    }
+    ${s}.l2-account-banner {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      background-color: #F1F5F9 !important;
+      color: #0F172A !important;
+      border-top: 1.5px solid #334155;
+      border-bottom: 1px solid #CBD5E1;
+      padding: 4px 6px;
+      font-size: ${fontPx}px;
+      break-after: avoid;
+      page-break-after: avoid;
+    }
+    ${s}table.l2-table {
+      width: 100%;
+      max-width: 100%;
+      table-layout: fixed;
+      border-collapse: collapse;
+      background: #FFFFFF !important;
+    }
+    ${s}table.l2-table thead {
+      display: table-header-group;
+    }
+    ${s}table.l2-table tr {
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    ${s}table.l2-table th {
+      border-top: 1px solid #0F172A;
+      border-bottom: 1.5px solid #0F172A;
+      background-color: #F8FAFC !important;
+      color: #0F172A !important;
+      font-weight: 700;
+      text-align: left;
+      padding: ${cellPyPx + 1}px ${cellPxPx}px;
+      font-size: ${Math.max(7, fontPx - .4)}px;
+      text-transform: uppercase;
+      letter-spacing: 0.03em !important;
+      vertical-align: bottom;
+      overflow-wrap: anywhere;
+    }
+    ${s}table.l2-table td {
+      border-bottom: 1px solid #E2E8F0;
+      padding: ${cellPyPx}px ${cellPxPx}px;
+      font-size: ${fontPx}px;
+      color: #0F172A !important;
+      background-color: #FFFFFF !important;
+      vertical-align: top;
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    ${s}table.l2-table tbody tr.l2-row-alt td {
+      background-color: #FAFAFA !important;
+    }
+    ${s}table.l2-table tbody tr.l2-row-pending td {
+      color: #64748B !important;
+      font-style: italic;
+    }
+    ${s}table.l2-table tbody tr.l2-row-void td {
+      color: #94A3B8 !important;
+      text-decoration: line-through;
+    }
+    ${s}table.l2-table tfoot td {
+      border-top: 1.5px solid #0F172A;
+      border-bottom: 3px double #0F172A;
+      background-color: #F8FAFC !important;
+      font-weight: 700;
+      color: #0F172A !important;
+      padding: ${cellPyPx + 1.5}px ${cellPxPx}px;
+    }
+    ${s}.l2-num {
+      font-family: 'IBM Plex Mono', Consolas, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+      text-align: right !important;
+      white-space: nowrap;
+    }
+    ${s}.l2-mono {
+      font-family: 'IBM Plex Mono', Consolas, Menlo, monospace;
+      font-variant-numeric: tabular-nums;
+    }
+    ${s}.l2-center {
+      text-align: center !important;
+    }
+    ${s}.l2-muted {
+      color: #64748B !important;
+      font-size: ${Math.max(6.8, fontPx - 1)}px;
+    }
+    ${s}.l2-stage {
+      font-family: 'IBM Plex Mono', Consolas, Menlo, monospace;
+      font-size: ${Math.max(6.8, fontPx - 1)}px;
+      font-weight: 700;
+    }
+    ${s}.l2-stage-award { color: #1E3A8A !important; }
+    ${s}.l2-stage-mod { color: #6B21A8 !important; }
+    ${s}.l2-stage-received { color: #166534 !important; }
+    ${s}.l2-stage-pending { color: #92400E !important; }
+    ${s}.l2-stage-void { color: #94A3B8 !important; }
+    ${s}.l2-signatories {
+      margin-top: 18px;
+      padding-top: 10px;
+      border-top: 1px solid #CBD5E1;
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 24px;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    ${s}.l2-sig-role {
+      font-size: ${Math.max(7, fontPx - .8)}px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.05em !important;
+      color: #475569 !important;
+      margin-bottom: 24px;
+    }
+    ${s}.l2-sig-line {
+      border-top: 1px solid #0F172A;
+      padding-top: 3px;
+      font-size: ${fontPx}px;
+      font-weight: 600;
+      color: #0F172A !important;
+    }
+    ${s}.l2-sig-date {
+      font-size: ${Math.max(7, fontPx - 1)}px;
+      color: #64748B !important;
+      margin-top: 2px;
+    }
+    ${s}.l2-doc-footnote {
+      margin-top: 10px;
+      padding-top: 4px;
+      border-top: 1px solid #E2E8F0;
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 7.5px;
+      color: #64748B !important;
+    }
+  `;
+}
+function buildLedger2PrintCss(params) {
+	const { cssPaperSize, orientation, fontPx, cellPyPx, cellPxPx } = params;
+	return `
+    @page {
+      size: ${cssPaperSize} ${orientation};
+      margin: 12mm 10mm 14mm 10mm;
+      @bottom-left {
+        content: "SiteTrack Pro — Official Project Subsidiary Ledger";
+        font-family: 'Plus Jakarta Sans', 'Segoe UI', Arial, sans-serif;
+        font-size: 7pt;
+        color: #64748B;
+      }
+      @bottom-right {
+        content: "Page " counter(page) " of " counter(pages);
+        font-family: 'IBM Plex Mono', Consolas, monospace;
+        font-size: 7.5pt;
+        color: #475569;
+      }
+    }
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: #FFFFFF !important;
+      color: #0F172A !important;
+      font-family: 'Plus Jakarta Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Arial, sans-serif;
+      font-variant-numeric: tabular-nums;
+      -webkit-print-color-adjust: exact !important;
+      print-color-adjust: exact !important;
+      width: 100%;
+      max-width: 100%;
+    }
+    ${buildLedger2SheetCss({
+		scope: "",
+		fontPx,
+		cellPyPx,
+		cellPxPx
+	})}
+  `;
+}
+var Ledger2ReportView = ({ projects, subProjects, contractsTCP, contractPayments, contractors, sites, projectTypes, activeUser, initialProjectId = null, onProjectChange }) => {
+	const [selectedProjectId, setSelectedProjectId] = (0, import_react.useState)(initialProjectId || "");
+	const [projectSearchQuery, setProjectSearchQuery] = (0, import_react.useState)("");
+	const [isComboOpen, setIsComboOpen] = (0, import_react.useState)(false);
+	const comboRef = (0, import_react.useRef)(null);
+	const [groupingMode, setGroupingMode] = (0, import_react.useState)("chronological");
+	const [subProjectFilter, setSubProjectFilter] = (0, import_react.useState)("ALL");
+	const [includePendingRfps, setIncludePendingRfps] = (0, import_react.useState)(true);
+	const [includeVoided, setIncludeVoided] = (0, import_react.useState)(false);
+	const [isPrintModalOpen, setIsPrintModalOpen] = (0, import_react.useState)(false);
+	const [paperSize, setPaperSize] = (0, import_react.useState)("a4");
+	const [orientation, setOrientation] = (0, import_react.useState)("landscape");
+	const [scaleKey, setScaleKey] = (0, import_react.useState)("compact");
+	const [showReconciliation, setShowReconciliation] = (0, import_react.useState)(true);
+	const [showJournal, setShowJournal] = (0, import_react.useState)(true);
+	const [showContractSchedule, setShowContractSchedule] = (0, import_react.useState)(true);
+	const [showTaxRegister, setShowTaxRegister] = (0, import_react.useState)(true);
+	const [showSignatories, setShowSignatories] = (0, import_react.useState)(true);
+	(0, import_react.useEffect)(() => {
+		setSelectedProjectId(initialProjectId || "");
+		setSubProjectFilter("ALL");
+		setProjectSearchQuery("");
+		setIsComboOpen(false);
+	}, [initialProjectId]);
+	(0, import_react.useEffect)(() => {
+		const onOutsideClick = (e) => {
+			if (comboRef.current && !comboRef.current.contains(e.target)) {
+				setIsComboOpen(false);
+				setProjectSearchQuery("");
+			}
+		};
+		document.addEventListener("mousedown", onOutsideClick);
+		return () => document.removeEventListener("mousedown", onOutsideClick);
+	}, []);
+	const sitesByCode = (0, import_react.useMemo)(() => new Map(sites.map((s) => [s.siteCode, s])), [sites]);
+	const typesByCode = (0, import_react.useMemo)(() => new Map(projectTypes.map((t) => [t.typeCode, t])), [projectTypes]);
+	const subProjectsById = (0, import_react.useMemo)(() => new Map(subProjects.map((sp) => [sp.subProjectId, sp])), [subProjects]);
+	const contractorNameMap = (0, import_react.useMemo)(() => new Map(contractors.map((c) => [c.contractorCode.toUpperCase(), c.contractorName])), [contractors]);
+	const contractRollups = (0, import_react.useMemo)(() => computeContractRollups(contractsTCP, contractPayments), [contractsTCP, contractPayments]);
+	const filteredProjects = (0, import_react.useMemo)(() => {
+		const q = projectSearchQuery.trim().toLowerCase();
+		if (!q) return projects;
+		return projects.filter((p) => {
+			const site = sitesByCode.get(p.siteCode);
+			const pType = typesByCode.get(p.typeCode);
+			return [
+				p.projectName,
+				p.projectId,
+				p.siteCode,
+				p.siteName,
+				site?.siteName,
+				p.developer,
+				site?.developer,
+				p.typeName,
+				pType?.typeName,
+				p.unitIdentifier,
+				p.status
+			].filter(Boolean).join(" ").toLowerCase().includes(q);
+		});
+	}, [
+		projects,
+		projectSearchQuery,
+		sitesByCode,
+		typesByCode
+	]);
+	const selectedProject = (0, import_react.useMemo)(() => selectedProjectId ? projects.find((p) => p.projectId === selectedProjectId) || null : null, [projects, selectedProjectId]);
+	const projectSubProjects = (0, import_react.useMemo)(() => {
+		if (!selectedProject) return [];
+		return subProjects.filter((sp) => sp.projectId === selectedProject.projectId);
+	}, [selectedProject, subProjects]);
+	const handleSelectProject = (projectId) => {
+		setSelectedProjectId(projectId);
+		setSubProjectFilter("ALL");
+		setProjectSearchQuery("");
+		setIsComboOpen(false);
+		onProjectChange?.(projectId);
+	};
+	const ledgerModel = (0, import_react.useMemo)(() => {
+		if (!selectedProject) return null;
+		const resolvedSite = sitesByCode.get(selectedProject.siteCode);
+		const resolvedType = typesByCode.get(selectedProject.typeCode);
+		const fullSiteName = resolvedSite?.siteName || selectedProject.siteName || selectedProject.siteCode || "—";
+		const fullDeveloper = selectedProject.developer || resolvedSite?.developer || "—";
+		const fullTypeName = selectedProject.typeName || resolvedType?.typeName || selectedProject.typeCode || "—";
+		const scopedContractsAll = contractsTCP.filter((c) => {
+			if (c.projectId !== selectedProject.projectId) return false;
+			if (subProjectFilter !== "ALL" && c.subProjectId !== subProjectFilter) return false;
+			return true;
+		});
+		const activeContracts = scopedContractsAll.filter((c) => c.contractStatus !== "CANCEL");
+		const displayContracts = includeVoided ? scopedContractsAll : activeContracts;
+		const displayContractIds = new Set(displayContracts.map((c) => c.contractId));
+		const contractById = new Map(scopedContractsAll.map((c) => [c.contractId, c]));
+		const scopedPayments = contractPayments.filter((p) => {
+			if (!displayContractIds.has(p.contractId)) return false;
+			if (!includeVoided && p.paymentStatus === "CANCELLED") return false;
+			if (!includePendingRfps && (p.paymentStatus === "RFP_SUBMITTED" || p.paymentStatus === "CHEQUE_RELEASED")) return false;
+			return true;
+		});
+		const buildRunningEntries = (contractsList, paymentsList) => {
+			const raw = [];
+			for (const c of contractsList) {
+				const subName = subProjectsById.get(c.subProjectId)?.subProjectName || c.subProjectName || c.subProjectId;
+				const contractorName = c.contractorName || contractorNameMap.get(c.contractorCode.toUpperCase()) || c.contractorCode;
+				const isVoid = c.contractStatus === "CANCEL";
+				const isOriginal = c.tcpType === "Original";
+				const awardAmt = roundCurrency(Number(c.tcpAmount) || 0);
+				raw.push({
+					id: `CON-${c.contractId}-${c.rowNumber}`,
+					date: c.awardDate || selectedProject.createdAt || "",
+					sortOrder: 1,
+					refNo: c.contractId,
+					secondaryRef: c.tcpId || "",
+					contractId: c.contractId,
+					subProjectId: c.subProjectId,
+					subProjectName: subName,
+					contractorName,
+					particulars: `${c.tcpType} Contract Award${c.parentContractId ? ` (Ref: ${c.parentContractId})` : ""}${c.remarks ? ` — ${c.remarks}` : ""}`,
+					stageCode: isVoid ? "VOID" : isOriginal ? "AWARD" : "MOD",
+					isSettled: !isVoid,
+					isVoid,
+					awardAmount: isVoid ? 0 : awardAmt,
+					chequePaid: 0,
+					taxWithheld: 0,
+					pendingAmount: 0
+				});
+			}
+			for (const p of paymentsList) {
+				const parentContract = contractById.get(p.contractId);
+				const subName = subProjectsById.get(p.subProjectId)?.subProjectName || parentContract?.subProjectName || p.subProjectId;
+				const contractorName = parentContract?.contractorName || (parentContract ? contractorNameMap.get(parentContract.contractorCode.toUpperCase()) : "") || p.contractorName || p.rfpPayee || "—";
+				const isVoid = p.paymentStatus === "CANCELLED" || parentContract?.contractStatus === "CANCEL";
+				const isReceived = !isVoid && p.paymentStatus === "RECEIVED";
+				const isCvReleased = !isVoid && p.paymentStatus === "CHEQUE_RELEASED";
+				const primaryRef = p.cvNumber ? `CV ${p.cvNumber}` : p.rfpNumber ? `RFP ${p.rfpNumber}` : p.paymentId;
+				const secondaryParts = [];
+				if (p.cvNumber && p.rfpNumber) secondaryParts.push(`RFP ${p.rfpNumber}`);
+				if (p.receiptNumber) secondaryParts.push(`${p.receiptType ? `${p.receiptType} ` : ""}${p.receiptNumber}`);
+				const effectiveDate = isReceived ? p.receiptDate || p.cvDate || p.rfpDate || p.updatedAt || "" : isCvReleased ? p.cvDate || p.rfpDate || p.updatedAt || "" : p.rfpDate || p.updatedAt || "";
+				const chequeAmt = roundCurrency(Number(p.chequeAmount) || 0);
+				const whtAmt = roundCurrency(Number(p.withheldAmount) || 0);
+				const rfpAmt = roundCurrency(Number(p.rfpAmount) || 0);
+				const particularsParts = [p.billingType];
+				if (p.rfpRemarks) particularsParts.push(p.rfpRemarks);
+				if (p.retentionDeducted > 0) particularsParts.push(`Ret. held: ${formatNum(p.retentionDeducted)}`);
+				raw.push({
+					id: `PAY-${p.paymentId}-${p.rowNumber}`,
+					date: effectiveDate,
+					sortOrder: isReceived ? 3 : 2,
+					refNo: primaryRef,
+					secondaryRef: secondaryParts.join(" · "),
+					contractId: p.contractId,
+					subProjectId: p.subProjectId,
+					subProjectName: subName,
+					contractorName,
+					particulars: particularsParts.join(" — "),
+					stageCode: isVoid ? "VOID" : isReceived ? "RECEIVED" : isCvReleased ? "CV REL" : "RFP",
+					isSettled: isReceived,
+					isVoid,
+					awardAmount: 0,
+					chequePaid: isReceived ? chequeAmt : 0,
+					taxWithheld: isReceived ? whtAmt : 0,
+					pendingAmount: !isVoid && !isReceived ? chequeAmt > 0 ? roundCurrency(chequeAmt + whtAmt) : rfpAmt : 0
+				});
+			}
+			raw.sort((a, b) => {
+				const dateCmp = (a.date || "9999-99-99").localeCompare(b.date || "9999-99-99");
+				if (dateCmp !== 0) return dateCmp;
+				if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
+				return a.id.localeCompare(b.id);
+			});
+			let running = 0;
+			let totalAward = 0;
+			let totalCheques = 0;
+			let totalTax = 0;
+			return {
+				entries: raw.map((item) => {
+					if (item.isSettled && !item.isVoid) {
+						running = roundCurrency(running + item.awardAmount - item.chequePaid - item.taxWithheld);
+						totalAward = roundCurrency(totalAward + item.awardAmount);
+						totalCheques = roundCurrency(totalCheques + item.chequePaid);
+						totalTax = roundCurrency(totalTax + item.taxWithheld);
+					}
+					return {
+						...item,
+						runningBalance: running
+					};
+				}),
+				totalAward,
+				totalCheques,
+				totalTax,
+				closingBalance: running
+			};
+		};
+		const journal = buildRunningEntries(displayContracts, scopedPayments);
+		let originalTcp = 0;
+		let modificationsTcp = 0;
+		let modificationsCount = 0;
+		let totalRevisedTcp = 0;
+		let totalChequesSettled = 0;
+		let totalWithheldSettled = 0;
+		let totalGrossSettled = 0;
+		let totalRetentionHeld = 0;
+		let totalSafeBillable = 0;
+		let totalInFlightRfp = 0;
+		let totalEndingBalance = 0;
+		const contractSchedule = activeContracts.map((c) => {
+			const r = contractRollups[c.contractId];
+			const tcpAmt = r ? r.tcpAmount : roundCurrency(Number(c.tcpAmount) || 0);
+			const cheques = r ? r.receivedChequePaid : 0;
+			const wht = r ? r.withholdingAlreadyDeducted : 0;
+			const grossSettled = r ? r.receivedGrossDeducted : 0;
+			const retHeld = r ? r.unreleasedRetentionHoldback : 0;
+			const safeRel = r ? r.safeRemainingProgressBillable : tcpAmt;
+			const inFlight = r ? r.inFlightRFPAmount : 0;
+			const endingBal = r ? r.remainingTCPAfterReceived : tcpAmt;
+			const whtTarget = r ? r.withholdingTargetAmount : 0;
+			totalRevisedTcp = roundCurrency(totalRevisedTcp + tcpAmt);
+			if (c.tcpType === "Original") originalTcp = roundCurrency(originalTcp + tcpAmt);
+			else {
+				modificationsTcp = roundCurrency(modificationsTcp + tcpAmt);
+				modificationsCount += 1;
+			}
+			totalChequesSettled = roundCurrency(totalChequesSettled + cheques);
+			totalWithheldSettled = roundCurrency(totalWithheldSettled + wht);
+			totalGrossSettled = roundCurrency(totalGrossSettled + grossSettled);
+			totalRetentionHeld = roundCurrency(totalRetentionHeld + retHeld);
+			totalSafeBillable = roundCurrency(totalSafeBillable + safeRel);
+			totalInFlightRfp = roundCurrency(totalInFlightRfp + inFlight);
+			totalEndingBalance = roundCurrency(totalEndingBalance + endingBal);
+			const subName = subProjectsById.get(c.subProjectId)?.subProjectName || c.subProjectName || c.subProjectId;
+			const contractorName = c.contractorName || contractorNameMap.get(c.contractorCode.toUpperCase()) || c.contractorCode;
+			const contractScopedPayments = scopedPayments.filter((p) => p.contractId === c.contractId);
+			return {
+				contract: c,
+				subProjectName: subName,
+				contractorName,
+				tcpAmt,
+				cheques,
+				wht,
+				grossSettled,
+				retHeld,
+				safeRel,
+				inFlight,
+				endingBal,
+				whtTarget,
+				subLedger: buildRunningEntries([c], contractScopedPayments)
+			};
+		});
+		const taxRegister = contractSchedule.filter((row) => row.contract.hasWithholdingTax || row.wht > 0 || row.whtTarget > 0).map((row) => {
+			const bir = row.contract.birTaxInfo;
+			const taxBasis = bir?.taxMode === "VAT_LUMP_SUM_2PCT" ? "VAT Inc. · 2% Lump Sum" : bir?.taxMode === "VAT_SEPARATED_LABOR_MAT" ? `VAT Inc. · ${bir.laborEwtPercent}%L / ${bir.materialEwtPercent}%M` : bir?.taxMode === "NON_VAT_LUMP_OR_SEP" ? "Non-VAT" : bir?.taxMode === "GOVT_VAT_5PCT_EWT_2PCT" ? "Govt 5% + 2%" : bir?.taxMode === "CUSTOM_MANUAL" ? "Manual Override" : `EWT ${row.contract.withholdingTaxPercent}%`;
+			const vatAmt = bir?.computedVatAmount ?? 0;
+			const variance = roundCurrency(row.whtTarget - row.wht);
+			return {
+				contractId: row.contract.contractId,
+				subProjectName: row.subProjectName,
+				contractorName: row.contractorName,
+				tcpAmt: row.tcpAmt,
+				taxBasis,
+				vatAmt,
+				targetWht: row.whtTarget,
+				actualWht: row.wht,
+				variance
+			};
+		});
+		const totalPaymentReceivedGrossCheck = roundCurrency(contractPayments.filter((p) => activeContracts.some((c) => c.contractId === p.contractId) && p.paymentStatus === "RECEIVED").reduce((acc, p) => acc + getPaymentSettledGross(p), 0));
+		return {
+			project: selectedProject,
+			fullSiteName,
+			fullDeveloper,
+			fullTypeName,
+			journal,
+			contractSchedule,
+			taxRegister,
+			reconciliation: {
+				originalTcp,
+				modificationsTcp,
+				modificationsCount,
+				totalRevisedTcp,
+				totalChequesSettled,
+				totalWithheldSettled,
+				totalGrossSettled: Math.max(totalGrossSettled, totalPaymentReceivedGrossCheck),
+				totalRetentionHeld,
+				totalSafeBillable,
+				totalInFlightRfp,
+				totalEndingBalance,
+				totalTaxVat: roundCurrency(taxRegister.reduce((acc, t) => acc + t.vatAmt, 0)),
+				totalTaxTarget: roundCurrency(taxRegister.reduce((acc, t) => acc + t.targetWht, 0)),
+				totalTaxActual: roundCurrency(taxRegister.reduce((acc, t) => acc + t.actualWht, 0)),
+				totalTaxVariance: roundCurrency(taxRegister.reduce((acc, t) => acc + t.variance, 0))
+			}
+		};
+	}, [
+		selectedProject,
+		sitesByCode,
+		typesByCode,
+		contractsTCP,
+		contractPayments,
+		subProjectFilter,
+		includeVoided,
+		includePendingRfps,
+		subProjectsById,
+		contractorNameMap,
+		contractRollups
+	]);
+	const paperSpec = PAPER_SPECS[paperSize];
+	const scaleSpec = getScaleSpec(scaleKey, orientation);
+	const previewPaperWidthMm = orientation === "landscape" ? paperSpec.heightMm : paperSpec.widthMm;
+	const previewPaperHeightMm = orientation === "landscape" ? paperSpec.widthMm : paperSpec.heightMm;
+	const handlePrintLedger2 = () => {
+		const sourceEl = document.getElementById("sitetrack-ledger2-print-source");
+		if (!sourceEl) {
+			window.print();
+			return;
+		}
+		const printableWidthMm = Math.max(120, previewPaperWidthMm - 20);
+		const iframe = document.createElement("iframe");
+		iframe.style.position = "fixed";
+		iframe.style.left = "-10000px";
+		iframe.style.top = "0";
+		iframe.style.width = `${printableWidthMm}mm`;
+		iframe.style.height = "1px";
+		iframe.style.border = "0";
+		iframe.style.opacity = "0";
+		iframe.style.pointerEvents = "none";
+		iframe.setAttribute("aria-hidden", "true");
+		document.body.appendChild(iframe);
+		const doc = iframe.contentWindow?.document;
+		if (!doc) {
+			document.body.removeChild(iframe);
+			window.print();
+			return;
+		}
+		const css = buildLedger2PrintCss({
+			cssPaperSize: paperSpec.cssSize,
+			orientation,
+			fontPx: scaleSpec.fontPx,
+			cellPyPx: scaleSpec.cellPyPx,
+			cellPxPx: scaleSpec.cellPxPx
+		});
+		const docTitle = selectedProject ? `SiteTrack Pro — Subsidiary Ledger (${selectedProject.projectName || selectedProject.projectId})` : "SiteTrack Pro — Project Subsidiary Ledger";
+		doc.open();
+		doc.write(`<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>${docTitle}</title>
+    <style>${css}</style>
+  </head>
+  <body>
+    ${sourceEl.outerHTML}
+  </body>
+</html>`);
+		doc.close();
+		window.setTimeout(() => {
+			try {
+				iframe.contentWindow?.focus();
+				iframe.contentWindow?.print();
+			} finally {
+				window.setTimeout(() => {
+					if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+				}, 1200);
+			}
+		}, 180);
+	};
+	const renderStageLabel = (entry) => {
+		const cls = entry.stageCode === "AWARD" ? "l2-stage l2-stage-award" : entry.stageCode === "MOD" ? "l2-stage l2-stage-mod" : entry.stageCode === "RECEIVED" ? "l2-stage l2-stage-received" : entry.stageCode === "VOID" ? "l2-stage l2-stage-void" : "l2-stage l2-stage-pending";
+		return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+			className: cls,
+			children: entry.stageCode
+		});
+	};
+	const renderJournalTableRows = (entries) => {
+		if (entries.length === 0) return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tr", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+			colSpan: 8,
+			className: "l2-center l2-muted",
+			children: "No ledger postings recorded for this selection."
+		}) });
+		return entries.map((entry, idx) => {
+			const rowClass = entry.isVoid ? "l2-row-void" : !entry.isSettled ? "l2-row-pending" : idx % 2 === 1 ? "l2-row-alt" : "";
+			return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
+				className: rowClass,
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+						className: "l2-mono",
+						children: entry.date ? formatShortDate(entry.date) : "—"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "l2-mono",
+						style: { fontWeight: 600 },
+						children: entry.refNo
+					}), entry.secondaryRef && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "l2-muted l2-mono",
+						children: entry.secondaryRef
+					})] }),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						style: { fontWeight: 600 },
+						children: entry.subProjectName
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "l2-muted",
+						children: [
+							entry.contractorName,
+							" · ",
+							entry.particulars
+						]
+					})] }),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+						className: "l2-center",
+						children: renderStageLabel(entry)
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+						className: "l2-num",
+						children: entry.awardAmount !== 0 ? formatNum(entry.awardAmount) : "—"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+						className: "l2-num",
+						children: entry.chequePaid > 0 ? formatNum(entry.chequePaid) : entry.pendingAmount > 0 ? `(${formatNum(entry.pendingAmount)})` : "—"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+						className: "l2-num",
+						children: entry.taxWithheld > 0 ? formatNum(entry.taxWithheld) : "—"
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+						className: "l2-num",
+						style: { fontWeight: 700 },
+						children: formatNum(entry.runningBalance)
+					})
+				]
+			}, entry.id);
+		});
+	};
+	const renderLedgerDocument = (containerId) => {
+		if (!ledgerModel) return null;
+		const { project, fullSiteName, fullDeveloper, fullTypeName, journal, contractSchedule, taxRegister, reconciliation } = ledgerModel;
+		const todayStr = formatDisplayDate((/* @__PURE__ */ new Date()).toISOString().slice(0, 10));
+		const activeScopeLabel = subProjectFilter === "ALL" ? "All Sub-Projects" : subProjectsById.get(subProjectFilter)?.subProjectName || subProjectFilter;
+		return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			id: containerId,
+			className: "l2-sheet st-print-doc",
+			children: [
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "l2-masthead",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+						className: "l2-title",
+						children: "Project Subsidiary Ledger"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "l2-subtitle",
+						children: "SiteTrack Pro · Official Contract Commitments, Disbursements & Running Balance Statement"
+					})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "l2-meta",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Ledger Ref:" }),
+								" ",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "l2-mono",
+									children: ["LGR2-", project.projectId]
+								})
+							] }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Statement Date:" }),
+								" ",
+								todayStr,
+								" ·",
+								" ",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Currency:" }),
+								" PHP (₱)"
+							] }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Scope:" }),
+								" ",
+								activeScopeLabel
+							] })
+						]
+					})]
+				}),
+				showReconciliation && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "l2-recon-grid",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+						className: "l2-block-heading",
+						children: "Account Particulars"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("table", {
+						className: "l2-kv-table",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tbody", { children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-kv-label",
+								children: "Project Name"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-kv-value",
+								style: { fontWeight: 700 },
+								children: project.projectName || "—"
+							})] }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-kv-label",
+								children: "Project ID"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-kv-value l2-mono",
+								children: project.projectId
+							})] }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-kv-label",
+								children: "Site"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-kv-value",
+								children: fullSiteName
+							})] }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-kv-label",
+								children: "Developer"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-kv-value",
+								children: fullDeveloper
+							})] }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-kv-label",
+								children: "Project Type"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-kv-value",
+								children: fullTypeName
+							})] }),
+							project.unitIdentifier && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-kv-label",
+								children: "Unit / Lot"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-kv-value l2-mono",
+								children: project.unitIdentifier
+							})] }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-kv-label",
+								children: "Project Status"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
+								className: "l2-kv-value",
+								children: [
+									project.status,
+									" · ",
+									projectSubProjects.length,
+									" ",
+									"Sub-Project",
+									projectSubProjects.length === 1 ? "" : "s",
+									" ·",
+									" ",
+									contractSchedule.length,
+									" Active Contract",
+									contractSchedule.length === 1 ? "" : "s"
+								]
+							})] })
+						] })
+					})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+						className: "l2-block-heading",
+						children: "Account Reconciliation"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("table", {
+						className: "l2-eq-table",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("colgroup", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "64%" } }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "36%" } })] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tbody", { children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: "Original Contract TCP" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-num",
+								children: formatNum(reconciliation.originalTcp)
+							})] }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", { children: [
+								"Add: Modifications / Escalations (",
+								reconciliation.modificationsCount,
+								")"
+							] }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								className: "l2-num",
+								children: formatNum(reconciliation.modificationsTcp)
+							})] }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
+								className: "l2-eq-subtotal",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: "Total Revised Contract TCP" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalRevisedTcp)
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: "Less: Net Cheques Paid (Received)" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
+								className: "l2-num",
+								children: [
+									"(",
+									formatNum(reconciliation.totalChequesSettled),
+									")"
+								]
+							})] }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: "Less: BIR Form 2307 Tax Withheld" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
+								className: "l2-num",
+								children: [
+									"(",
+									formatNum(reconciliation.totalWithheldSettled),
+									")"
+								]
+							})] }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
+								className: "l2-eq-subtotal",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: "Total Gross Settled to Date" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalGrossSettled)
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
+								className: "l2-eq-ending",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: "Ending Contract Balance" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalEndingBalance)
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
+								className: "l2-eq-memo",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: "Memo: Unreleased Retention Holdback" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalRetentionHeld)
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
+								className: "l2-eq-memo",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: "Memo: Safe Progress Billable (Excl. Ret.)" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalSafeBillable)
+								})]
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
+								className: "l2-eq-memo",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: "Memo: Pending In-Flight RFPs / Unreceived CVs" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalInFlightRfp)
+								})]
+							})
+						] })]
+					})] })]
+				}),
+				showJournal && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "l2-section",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "l2-section-head",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+							className: "l2-section-title",
+							children: groupingMode === "chronological" ? "1. Chronological General Ledger & Running Balance" : "1. Subsidiary Ledger Grouped by Contract Account"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "l2-section-note",
+							children: "Amounts in parentheses ( ) indicate pending RFPs/CVs not yet deducted from settled running balance."
+						})]
+					}), groupingMode === "chronological" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("table", {
+						className: "l2-table",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("colgroup", { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "9%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "13%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "27%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "9%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "10.5%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "10.5%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "10%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "11%" } })
+							] }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Date" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Ref / Doc No." }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Sub-Project & Particulars" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "l2-center",
+									children: "Stage"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "l2-num",
+									children: "Award (+)"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "l2-num",
+									children: "Cheque (−)"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "l2-num",
+									children: "2307 WHT (−)"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "l2-num",
+									children: "Running Bal."
+								})
+							] }) }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("tbody", { children: renderJournalTableRows(journal.entries) }),
+							journal.entries.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tfoot", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
+									colSpan: 4,
+									children: [
+										"Closing Ledger Totals (",
+										journal.entries.length,
+										" posting",
+										journal.entries.length === 1 ? "" : "s",
+										")"
+									]
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(journal.totalAward)
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(journal.totalCheques)
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(journal.totalTax)
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(journal.closingBalance)
+								})
+							] }) })
+						]
+					}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", { children: contractSchedule.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("table", {
+						className: "l2-table",
+						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tbody", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tr", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+							className: "l2-center l2-muted",
+							children: "No active contract accounts recorded for this selection."
+						}) }) })
+					}) : contractSchedule.map((group) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "l2-account-group",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "l2-account-banner",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: group.subProjectName }),
+								" ·",
+								" ",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: group.contractorName }),
+								" ",
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+									className: "l2-muted l2-mono",
+									children: [
+										"(",
+										group.contract.contractId,
+										" ·",
+										" ",
+										group.contract.tcpType,
+										")"
+									]
+								})
+							] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "l2-muted l2-mono",
+								children: [
+									"Terms: DP ",
+									group.contract.dpPercent,
+									"% · Ret",
+									" ",
+									group.contract.retentionPercent,
+									"% (Held:",
+									" ",
+									formatNum(group.retHeld),
+									" · Safe:",
+									" ",
+									formatNum(group.safeRel),
+									")"
+								]
+							})]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("table", {
+							className: "l2-table",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("colgroup", { children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "9%" } }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "13%" } }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "27%" } }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "9%" } }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "10.5%" } }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "10.5%" } }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "10%" } }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "11%" } })
+								] }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Date" }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Ref / Doc No." }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Particulars" }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+										className: "l2-center",
+										children: "Stage"
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+										className: "l2-num",
+										children: "Award (+)"
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+										className: "l2-num",
+										children: "Cheque (−)"
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+										className: "l2-num",
+										children: "2307 WHT (−)"
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+										className: "l2-num",
+										children: "Running Bal."
+									})
+								] }) }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("tbody", { children: renderJournalTableRows(group.subLedger.entries) }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("tfoot", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
+										colSpan: 4,
+										children: [
+											"Account Closing Subtotal (",
+											group.contract.contractId,
+											")"
+										]
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										className: "l2-num",
+										children: formatNum(group.subLedger.totalAward)
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										className: "l2-num",
+										children: formatNum(group.subLedger.totalCheques)
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										className: "l2-num",
+										children: formatNum(group.subLedger.totalTax)
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										className: "l2-num",
+										children: formatNum(group.subLedger.closingBalance)
+									})
+								] }) })
+							]
+						})]
+					}, `grp-${group.contract.contractId}`)) })]
+				}),
+				showContractSchedule && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "l2-section",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "l2-section-head",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+							className: "l2-section-title",
+							children: "2. Contract & Retention Standing Schedule"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "l2-section-note",
+							children: "Safe Billable = Ending Balance − Unreleased Retention Holdback"
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("table", {
+						className: "l2-table",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("colgroup", { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "22%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "18%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "10%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "10%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "10%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "10%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "10%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "10%" } })
+							] }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Sub-Project" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Contractor" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Type" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "l2-num",
+									children: "Contract TCP"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "l2-num",
+									children: "Gross Settled"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "l2-num",
+									children: "Ret. Held"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "l2-num",
+									children: "Safe Billable"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "l2-num",
+									children: "Ending Bal."
+								})
+							] }) }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("tbody", { children: contractSchedule.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tr", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+								colSpan: 8,
+								className: "l2-center l2-muted",
+								children: "No active contracts recorded."
+							}) }) : contractSchedule.map((row, idx) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
+								className: idx % 2 === 1 ? "l2-row-alt" : "",
+								children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+										style: { fontWeight: 600 },
+										children: row.subProjectName
+									}), row.contract.remarks && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+										className: "l2-muted",
+										children: row.contract.remarks
+									})] }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: row.contractorName }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: row.contract.tcpType }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										className: "l2-num",
+										children: formatNum(row.tcpAmt)
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										className: "l2-num",
+										children: formatNum(row.grossSettled)
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										className: "l2-num",
+										children: formatNum(row.retHeld)
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										className: "l2-num",
+										children: formatNum(row.safeRel)
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										className: "l2-num",
+										style: { fontWeight: 700 },
+										children: formatNum(row.endingBal)
+									})
+								]
+							}, `sched-${row.contract.contractId}`)) }),
+							contractSchedule.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tfoot", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
+									colSpan: 3,
+									children: [
+										"Schedule Total (",
+										contractSchedule.length,
+										" active contract",
+										contractSchedule.length === 1 ? "" : "s",
+										")"
+									]
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalRevisedTcp)
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalGrossSettled)
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalRetentionHeld)
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalSafeBillable)
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalEndingBalance)
+								})
+							] }) })
+						]
+					})]
+				}),
+				showTaxRegister && taxRegister.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "l2-section",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "l2-section-head",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+							className: "l2-section-title",
+							children: "3. BIR VAT & Form 2307 Withholding Tax Register"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "l2-section-note",
+							children: "Variance = Target EWT Obligation − Form 2307 Withheld to Date"
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("table", {
+						className: "l2-table",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("colgroup", { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "21%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "18%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "15%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "11.5%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "11.5%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "11.5%" } }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { style: { width: "11.5%" } })
+							] }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Sub-Project" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "Contractor" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", { children: "BIR Tax Basis" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "l2-num",
+									children: "12% VAT"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "l2-num",
+									children: "Target EWT"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "l2-num",
+									children: "2307 Withheld"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+									className: "l2-num",
+									children: "Unwithheld Bal."
+								})
+							] }) }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("tbody", { children: taxRegister.map((t, idx) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
+								className: idx % 2 === 1 ? "l2-row-alt" : "",
+								children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										style: { fontWeight: 600 },
+										children: t.subProjectName
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: t.contractorName }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", { children: t.taxBasis }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										className: "l2-num",
+										children: formatNum(t.vatAmt)
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										className: "l2-num",
+										children: formatNum(t.targetWht)
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										className: "l2-num",
+										children: formatNum(t.actualWht)
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										className: "l2-num",
+										children: formatNum(t.variance)
+									})
+								]
+							}, `tax2-${t.contractId}`)) }),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("tfoot", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", { children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									colSpan: 3,
+									children: "Total BIR Tax Register"
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalTaxVat)
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalTaxTarget)
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalTaxActual)
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+									className: "l2-num",
+									children: formatNum(reconciliation.totalTaxVariance)
+								})
+							] }) })
+						]
+					})]
+				}),
+				showSignatories && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "l2-signatories",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "l2-sig-role",
+								children: "Prepared By"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "l2-sig-line",
+								children: activeUser.fullName
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "l2-sig-date",
+								children: [
+									activeUser.roleTitle,
+									" · Date: ",
+									todayStr
+								]
+							})
+						] }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "l2-sig-role",
+								children: "Checked & Audited By"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "l2-sig-line",
+								children: "Signature Over Printed Name"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "l2-sig-date",
+								children: "Accounting / QS · Date: ________"
+							})
+						] }),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "l2-sig-role",
+								children: "Approved By"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "l2-sig-line",
+								children: "Signature Over Printed Name"
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "l2-sig-date",
+								children: "Project Head · Date: ________"
+							})
+						] })
+					]
+				}),
+				/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "l2-doc-footnote",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+						"SiteTrack Pro · Project Subsidiary Ledger (",
+						project.projectName,
+						")"
+					] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: ["Generated ", todayStr] })]
+				})
+			]
+		});
+	};
+	const selectedLabel = selectedProject ? `${selectedProject.projectName || selectedProject.projectId}${selectedProject.siteName ? ` — ${selectedProject.siteName}` : ""}` : "";
+	const screenLedgerCss = (0, import_react.useMemo)(() => buildLedger2SheetCss({
+		scope: "#sitetrack-ledger2-screen-scope",
+		fontPx: 11.5,
+		cellPyPx: 6,
+		cellPxPx: 8
+	}), []);
+	const previewModalCss = (0, import_react.useMemo)(() => buildLedger2SheetCss({
+		scope: "#sitetrack-ledger2-modal-scope",
+		fontPx: scaleSpec.fontPx,
+		cellPyPx: scaleSpec.cellPyPx,
+		cellPxPx: scaleSpec.cellPxPx
+	}), [scaleSpec]);
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+		className: "space-y-4",
+		children: [
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: screenLedgerCss }),
+			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "no-print rounded-xl border border-slate-200 bg-white p-4 space-y-3",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex flex-col lg:flex-row lg:items-center justify-between gap-3",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						ref: comboRef,
+						className: "relative flex-1 min-w-0",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "relative flex items-center",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Search, { className: "pointer-events-none absolute left-3 h-4 w-4 text-slate-400" }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+									type: "text",
+									role: "combobox",
+									"aria-expanded": isComboOpen,
+									"aria-label": "Select project for Ledger 2",
+									value: isComboOpen ? projectSearchQuery : selectedLabel,
+									onFocus: () => {
+										setIsComboOpen(true);
+										setProjectSearchQuery("");
+									},
+									onChange: (e) => {
+										setProjectSearchQuery(e.target.value);
+										if (!isComboOpen) setIsComboOpen(true);
+									},
+									placeholder: "Search and select a project to generate its subsidiary ledger...",
+									className: "w-full rounded-lg border border-slate-300 bg-white pl-9 pr-16 py-2 text-sm text-slate-900 placeholder:text-slate-400 focus:border-slate-900 focus:outline-none"
+								}),
+								selectedProjectId && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: () => handleSelectProject(""),
+									title: "Clear project selection",
+									className: "absolute right-8 rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X, { className: "h-3.5 w-3.5" })
+								}),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+									type: "button",
+									onClick: () => {
+										setIsComboOpen((prev) => !prev);
+										if (!isComboOpen) setProjectSearchQuery("");
+									},
+									"aria-label": "Toggle project list",
+									className: "absolute right-2 rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ChevronDown, { className: `h-4 w-4 transition-transform ${isComboOpen ? "rotate-180" : ""}` })
+								})
+							]
+						}), isComboOpen && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "absolute left-0 right-0 z-40 mt-1.5 max-h-80 overflow-y-auto rounded-lg border border-slate-300 bg-white shadow-xl",
+							children: filteredProjects.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "px-4 py-6 text-center text-xs text-slate-500",
+								children: "No matching projects found."
+							}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("ul", {
+								className: "divide-y divide-slate-100",
+								children: filteredProjects.map((p) => {
+									const isActive = p.projectId === selectedProjectId;
+									const siteName = sitesByCode.get(p.siteCode)?.siteName || p.siteName || p.siteCode;
+									const typeName = p.typeName || typesByCode.get(p.typeCode)?.typeName || p.typeCode;
+									return /* @__PURE__ */ (0, import_jsx_runtime.jsx)("li", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+										type: "button",
+										onClick: () => handleSelectProject(p.projectId),
+										className: `st-hover-row w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left text-xs transition-colors ${isActive ? "bg-slate-100 text-slate-900 font-semibold" : "text-slate-800 hover:bg-slate-50"}`,
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "min-w-0",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+												className: "font-semibold text-slate-900 truncate",
+												children: p.projectName || p.projectId
+											}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "mt-0.5 text-[11px] text-slate-500 truncate",
+												children: [
+													siteName,
+													" · ",
+													p.developer || "—",
+													" · ",
+													typeName
+												]
+											})]
+										}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "text-[11px] font-mono text-slate-500 shrink-0",
+											children: p.status
+										})]
+									}) }, p.projectId);
+								})
+							})
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+						type: "button",
+						disabled: !ledgerModel,
+						onClick: () => setIsPrintModalOpen(true),
+						className: "inline-flex items-center justify-center gap-2 rounded-lg bg-slate-900 px-4 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Printer, { className: "h-4 w-4" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Print / PDF Preview" })]
+					})]
+				}), ledgerModel && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-3",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex flex-wrap items-center gap-3",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: () => setGroupingMode("chronological"),
+								className: `rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${groupingMode === "chronological" ? "bg-white text-slate-900 shadow-xs" : "text-slate-600 hover:text-slate-900"}`,
+								children: "Chronological Journal"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: () => setGroupingMode("by_contract"),
+								className: `rounded-md px-3 py-1 text-xs font-medium transition-colors whitespace-nowrap ${groupingMode === "by_contract" ? "bg-white text-slate-900 shadow-xs" : "text-slate-600 hover:text-slate-900"}`,
+								children: "By Contract Account"
+							})]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("select", {
+							"aria-label": "Filter ledger by sub-project",
+							value: subProjectFilter,
+							onChange: (e) => setSubProjectFilter(e.target.value),
+							className: "rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-800 focus:border-slate-900 focus:outline-none",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", {
+								value: "ALL",
+								children: [
+									"All Sub-Projects (",
+									projectSubProjects.length,
+									")"
+								]
+							}), projectSubProjects.map((sp) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", {
+								value: sp.subProjectId,
+								children: sp.subProjectName
+							}, sp.subProjectId))]
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex flex-wrap items-center gap-4 text-xs text-slate-700",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+							className: "inline-flex items-center gap-1.5 cursor-pointer select-none",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+								type: "checkbox",
+								checked: includePendingRfps,
+								onChange: (e) => setIncludePendingRfps(e.target.checked),
+								className: "h-3.5 w-3.5 rounded border-slate-300 text-slate-900"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Show Pending RFPs / CVs" })]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+							className: "inline-flex items-center gap-1.5 cursor-pointer select-none",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+								type: "checkbox",
+								checked: includeVoided,
+								onChange: (e) => setIncludeVoided(e.target.checked),
+								className: "h-3.5 w-3.5 rounded border-slate-300 text-slate-900"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Include Voided Audit Trail" })]
+						})]
+					})]
+				})]
+			}),
+			!ledgerModel ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "rounded-xl border border-slate-200 bg-white p-12 text-center space-y-2",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "text-sm font-semibold text-slate-900",
+					children: "No project selected"
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+					className: "text-xs text-slate-500 max-w-md mx-auto",
+					children: "Select a project above to generate its chronological running-balance subsidiary ledger, contract standing schedule, BIR 2307 tax register, and printable statement."
+				})]
+			}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+				id: "sitetrack-ledger2-screen-scope",
+				className: "rounded-xl border border-slate-300 bg-white p-6 md:p-8 shadow-xs overflow-x-auto",
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+					className: "min-w-[820px]",
+					children: renderLedgerDocument()
+				})
+			}),
+			isPrintModalOpen && ledgerModel && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "fixed inset-0 z-50 flex items-center justify-center bg-slate-900/70 p-3 sm:p-5 backdrop-blur-[1px]",
+				role: "dialog",
+				"aria-modal": "true",
+				"aria-label": "Ledger 2 Print & PDF Preview",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("style", { children: previewModalCss }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex h-[94vh] w-full max-w-[1440px] flex-col overflow-hidden rounded-xl border border-slate-300 bg-white shadow-2xl",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center justify-between gap-3 border-b border-slate-200 bg-slate-50 px-5 py-3 shrink-0",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2.5 min-w-0",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(SlidersHorizontal, { className: "h-4 w-4 text-slate-700 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "min-w-0",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h2", {
+									className: "text-sm font-bold text-slate-900 truncate",
+									children: [
+										"Ledger 2 — Print & PDF Preview (",
+										ledgerModel.project.projectName,
+										")"
+									]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+									className: "text-xs text-slate-500 truncate",
+									children: [
+										paperSpec.label,
+										" ·",
+										" ",
+										orientation === "landscape" ? "Landscape" : "Portrait",
+										" · Margin-safe accounting layout"
+									]
+								})]
+							})]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2 shrink-0",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								onClick: handlePrintLedger2,
+								className: "inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-4 py-2 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Printer, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Print / Save PDF" })]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: () => setIsPrintModalOpen(false),
+								"aria-label": "Close print preview",
+								className: "rounded-lg border border-slate-300 bg-white p-2 text-slate-600 hover:bg-slate-100",
+								children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X, { className: "h-4 w-4" })
+							})]
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex flex-1 min-h-0 flex-col lg:flex-row",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "w-full lg:w-72 border-b lg:border-b-0 lg:border-r border-slate-200 bg-slate-50 p-4 space-y-4 overflow-y-auto shrink-0",
+							children: [
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
+									className: "block text-xs font-semibold text-slate-700 mb-1",
+									children: "Paper Size"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
+									value: paperSize,
+									onChange: (e) => setPaperSize(e.target.value),
+									className: "w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900",
+									children: Object.keys(PAPER_SPECS).map((key) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", {
+										value: key,
+										children: PAPER_SPECS[key].label
+									}, key))
+								})] }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
+									className: "block text-xs font-semibold text-slate-700 mb-1",
+									children: "Orientation"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									className: "grid grid-cols-2 gap-1.5",
+									children: ["landscape", "portrait"].map((ori) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										onClick: () => setOrientation(ori),
+										className: `rounded-md border px-2.5 py-1.5 text-xs font-medium capitalize transition-colors ${orientation === ori ? "border-slate-900 bg-slate-900 text-white" : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"}`,
+										children: ori
+									}, ori))
+								})] }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
+									className: "block text-xs font-semibold text-slate-700 mb-1",
+									children: "Typography Scale"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									className: "grid grid-cols-3 gap-1.5",
+									children: [
+										"comfortable",
+										"compact",
+										"dense"
+									].map((sc) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										onClick: () => setScaleKey(sc),
+										className: `rounded-md border px-2 py-1.5 text-xs font-medium capitalize transition-colors ${scaleKey === sc ? "border-slate-900 bg-slate-900 text-white" : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"}`,
+										children: sc
+									}, sc))
+								})] }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
+									className: "block text-xs font-semibold text-slate-700 mb-1",
+									children: "Ledger Format"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "grid grid-cols-2 gap-1.5",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										onClick: () => setGroupingMode("chronological"),
+										className: `rounded-md border px-2 py-1.5 text-xs font-medium transition-colors ${groupingMode === "chronological" ? "border-slate-900 bg-slate-900 text-white" : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"}`,
+										children: "Chronological"
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+										type: "button",
+										onClick: () => setGroupingMode("by_contract"),
+										className: `rounded-md border px-2 py-1.5 text-xs font-medium transition-colors ${groupingMode === "by_contract" ? "border-slate-900 bg-slate-900 text-white" : "border-slate-300 bg-white text-slate-700 hover:bg-slate-100"}`,
+										children: "By Contract"
+									})]
+								})] }),
+								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "border-t border-slate-200 pt-3 space-y-2",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+										className: "text-xs font-semibold text-slate-700",
+										children: "Sections Included"
+									}), [
+										{
+											label: "Account Reconciliation",
+											checked: showReconciliation,
+											toggle: setShowReconciliation
+										},
+										{
+											label: "Running Balance Ledger",
+											checked: showJournal,
+											toggle: setShowJournal
+										},
+										{
+											label: "Contract Standing Schedule",
+											checked: showContractSchedule,
+											toggle: setShowContractSchedule
+										},
+										{
+											label: "BIR Form 2307 Tax Register",
+											checked: showTaxRegister,
+											toggle: setShowTaxRegister
+										},
+										{
+											label: "Signatory & Audit Block",
+											checked: showSignatories,
+											toggle: setShowSignatories
+										}
+									].map((item) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("label", {
+										className: "flex items-center gap-2 text-xs text-slate-700 cursor-pointer",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("input", {
+											type: "checkbox",
+											checked: item.checked,
+											onChange: (e) => item.toggle(e.target.checked),
+											className: "h-3.5 w-3.5 rounded border-slate-300 text-slate-900"
+										}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: item.label })]
+									}, item.label))]
+								})
+							]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							id: "sitetrack-ledger2-modal-scope",
+							className: "flex-1 overflow-auto bg-slate-200 p-4 sm:p-6",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "st-print-paper-light mx-auto bg-white shadow-lg border border-slate-300",
+								style: {
+									width: `${previewPaperWidthMm}mm`,
+									minHeight: `${previewPaperHeightMm}mm`,
+									padding: "12mm 10mm 14mm 10mm",
+									maxWidth: "100%"
+								},
+								children: renderLedgerDocument("sitetrack-ledger2-print-source")
+							})
+						})]
 					})]
 				})]
 			})
@@ -23370,8 +25274,10 @@ function computeBirTaxBreakdown(params) {
 		effectiveWhtPercentOfGross
 	};
 }
-var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPayments, contractsPermission, paymentsPermission, activeUser, onSelectActiveUser, onOpenProfileModal, onOpenAdminAccounts, preselectedSubProjectId, onClearPreselectedSubProject, onAwardContractTCP, onUpdateContractTCP, onDeleteContractTCP, onCreateContractPayment, onUpdateContractPayment, onDeleteContractPayment, onNavigateTab, requestConfirmation }) => {
+var ContractsTCPView = ({ projects, subProjects, contractors, contractsTCP, contractPayments, contractsPermission, paymentsPermission, activeUser, onSelectActiveUser, onOpenProfileModal, onOpenAdminAccounts, preselectedSubProjectId, onClearPreselectedSubProject, onAwardContractTCP, onUpdateContractTCP, onDeleteContractTCP, onCreateContractPayment, onUpdateContractPayment, onDeleteContractPayment, onNavigateTab, requestConfirmation }) => {
 	const activeContractors = (0, import_react.useMemo)(() => contractors.filter((c) => c.active), [contractors]);
+	const projectsById = (0, import_react.useMemo)(() => new Map(projects.map((p) => [p.projectId, p])), [projects]);
+	const subProjectsById = (0, import_react.useMemo)(() => new Map(subProjects.map((sp) => [sp.subProjectId, sp])), [subProjects]);
 	const [activeSection, setActiveSection] = (0, import_react.useState)("contracts_and_rollups");
 	const [showBirGuide, setShowBirGuide] = (0, import_react.useState)(false);
 	const [isAwardFormOpen, setIsAwardFormOpen] = (0, import_react.useState)(false);
@@ -23409,7 +25315,7 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 	const [contractorFilter, setContractorFilter] = (0, import_react.useState)("ALL");
 	const [subProjectFilter, setSubProjectFilter] = (0, import_react.useState)("ALL");
 	const [searchQuery, setSearchQuery] = (0, import_react.useState)("");
-	const [contractSortKey, setContractSortKey] = (0, import_react.useState)("subProject");
+	const [contractSortKey, setContractSortKey] = (0, import_react.useState)("project");
 	const [contractSortDir, setContractSortDir] = (0, import_react.useState)("asc");
 	const [contractsPage, setContractsPage] = (0, import_react.useState)(1);
 	const CONTRACTS_PAGE_SIZE = 15;
@@ -23600,7 +25506,7 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 				}] : [],
 				{
 					label: "Linked Sub-Project",
-					value: `${selectedSubProject.subProjectCode} — ${selectedSubProject.subProjectName}`
+					value: `${selectedSubProject.subProjectId} — ${selectedSubProject.subProjectName} (${selectedSubProject.projectId})`
 				},
 				{
 					label: "Awarded Contractor",
@@ -23633,11 +25539,9 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 					contractId: effectiveContractId,
 					tcpId: effectiveTcpId,
 					parentContractId: parentContractId.trim(),
-					subProjectId: selectedSubProject.subProjectId,
-					subProjectCode: selectedSubProject.subProjectCode,
-					subProjectName: selectedSubProject.subProjectName,
 					projectId: selectedSubProject.projectId,
-					mainProjectCode: selectedSubProject.mainProjectCode,
+					subProjectId: selectedSubProject.subProjectId,
+					subProjectName: selectedSubProject.subProjectName,
 					tcpType,
 					tcpAmount: parsedAmount,
 					contractorCode: selectedContractor.contractorCode,
@@ -23736,8 +25640,8 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 					value: nextPaymentId
 				},
 				{
-					label: "Contract & Sub-Project",
-					value: `${targetContract.contractId} (${targetContract.tcpId || "TCP"}) · ${targetContract.subProjectCode}`
+					label: "Sub-Project & Contractor",
+					value: `${subProjectsById.get(targetContract.subProjectId)?.subProjectName || targetContract.subProjectName} · ${targetContract.contractorName}`
 				},
 				{
 					label: "Billing Type",
@@ -23769,9 +25673,8 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 				await onCreateContractPayment({
 					paymentId: nextPaymentId,
 					contractId: targetContract.contractId,
+					projectId: targetContract.projectId || subProjectsById.get(targetContract.subProjectId)?.projectId || "",
 					subProjectId: targetContract.subProjectId,
-					subProjectCode: targetContract.subProjectCode,
-					mainProjectCode: targetContract.mainProjectCode,
 					contractorCode: targetContract.contractorCode,
 					contractorName: targetContract.contractorName,
 					billingType: rfpBillingType,
@@ -23921,7 +25824,7 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 	};
 	const targetContractLabel = (contractId) => {
 		const found = contractsTCP.find((c) => c.contractId === contractId);
-		return found ? `${found.contractId} (${found.subProjectCode})` : contractId;
+		return found ? `${found.contractId} (${found.subProjectId})` : contractId;
 	};
 	const handleContractorReceiptSubmit = (e) => {
 		e.preventDefault();
@@ -24029,7 +25932,7 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 				},
 				{
 					label: "Linked Sub-Project",
-					value: `${record.subProjectCode} (${record.mainProjectCode})`
+					value: `${record.subProjectId} — ${record.subProjectName} (${record.projectId})`
 				},
 				{
 					label: "Contractor",
@@ -24108,7 +26011,7 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 				},
 				{
 					label: "Sub-Project",
-					value: `${record.subProjectCode} — ${record.subProjectName}`
+					value: `${record.subProjectId} — ${record.subProjectName}`
 				},
 				{
 					label: "TCP Amount",
@@ -24209,22 +26112,36 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 			if (contractorFilter !== "ALL" && c.contractorCode !== contractorFilter) return false;
 			if (subProjectFilter !== "ALL" && c.subProjectId !== subProjectFilter) return false;
 			if (!q) return true;
-			return c.contractId.toLowerCase().includes(q) || (c.tcpId || "").toLowerCase().includes(q) || (c.parentContractId || "").toLowerCase().includes(q) || c.subProjectCode.toLowerCase().includes(q) || c.subProjectName.toLowerCase().includes(q) || c.mainProjectCode.toLowerCase().includes(q) || c.contractorCode.toLowerCase().includes(q) || c.contractorName.toLowerCase().includes(q) || c.remarks.toLowerCase().includes(q);
+			const parentProj = projectsById.get(c.projectId);
+			const linkedSub = subProjectsById.get(c.subProjectId);
+			return c.contractId.toLowerCase().includes(q) || (c.tcpId || "").toLowerCase().includes(q) || (c.parentContractId || "").toLowerCase().includes(q) || c.subProjectId.toLowerCase().includes(q) || c.subProjectName.toLowerCase().includes(q) || (linkedSub?.subProjectName || "").toLowerCase().includes(q) || c.projectId.toLowerCase().includes(q) || (parentProj?.projectName || "").toLowerCase().includes(q) || c.contractorCode.toLowerCase().includes(q) || c.contractorName.toLowerCase().includes(q) || c.remarks.toLowerCase().includes(q);
 		});
 		const dir = contractSortDir === "asc" ? 1 : -1;
 		return [...list].sort((a, b) => {
 			const ra = rollupByContractId[a.contractId];
 			const rb = rollupByContractId[b.contractId];
 			switch (contractSortKey) {
+				case "project": {
+					const pa = projectsById.get(a.projectId)?.projectName || a.projectId;
+					const pb = projectsById.get(b.projectId)?.projectName || b.projectId;
+					return (pa.localeCompare(pb) || a.subProjectName.localeCompare(b.subProjectName) || a.contractId.localeCompare(b.contractId)) * dir;
+				}
+				case "contractor": return (a.contractorName.localeCompare(b.contractorName) || a.contractId.localeCompare(b.contractId)) * dir;
 				case "tcp": return (a.tcpAmount - b.tcpAmount) * dir;
 				case "paid": return ((ra?.receivedGrossDeducted || 0) - (rb?.receivedGrossDeducted || 0)) * dir;
 				case "balance": return ((ra?.remainingTCPAfterReceived ?? a.tcpAmount) - (rb?.remainingTCPAfterReceived ?? b.tcpAmount)) * dir;
 				case "status": return a.contractStatus.localeCompare(b.contractStatus) * dir;
-				default: return (a.subProjectCode.localeCompare(b.subProjectCode) || a.contractorName.localeCompare(b.contractorName) || a.contractId.localeCompare(b.contractId)) * dir;
+				default: {
+					const sa = a.subProjectName || subProjectsById.get(a.subProjectId)?.subProjectName || a.subProjectId;
+					const sb = b.subProjectName || subProjectsById.get(b.subProjectId)?.subProjectName || b.subProjectId;
+					return (sa.localeCompare(sb) || a.contractorName.localeCompare(b.contractorName) || a.contractId.localeCompare(b.contractId)) * dir;
+				}
 			}
 		});
 	}, [
 		contractsTCP,
+		projectsById,
+		subProjectsById,
 		rollupByContractId,
 		statusFilter,
 		typeFilter,
@@ -24261,7 +26178,9 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 		const list = contractPayments.filter((p) => {
 			if (paymentStageFilter !== "ALL" && p.paymentStatus !== paymentStageFilter) return false;
 			if (!q) return true;
-			return p.paymentId.toLowerCase().includes(q) || p.contractId.toLowerCase().includes(q) || p.subProjectCode.toLowerCase().includes(q) || p.rfpNumber.toLowerCase().includes(q) || p.rfpPayee.toLowerCase().includes(q) || (p.rfpRemarks || "").toLowerCase().includes(q) || p.cvNumber.toLowerCase().includes(q) || p.receiptNumber.toLowerCase().includes(q);
+			const linkedSub = subProjectsById.get(p.subProjectId);
+			const linkedProj = linkedSub ? projectsById.get(linkedSub.projectId) : void 0;
+			return p.paymentId.toLowerCase().includes(q) || p.contractId.toLowerCase().includes(q) || p.subProjectId.toLowerCase().includes(q) || (linkedSub?.subProjectName || "").toLowerCase().includes(q) || (linkedSub?.projectId || "").toLowerCase().includes(q) || (linkedProj?.projectName || "").toLowerCase().includes(q) || p.rfpNumber.toLowerCase().includes(q) || p.rfpPayee.toLowerCase().includes(q) || (p.rfpRemarks || "").toLowerCase().includes(q) || p.cvNumber.toLowerCase().includes(q) || p.receiptNumber.toLowerCase().includes(q);
 		});
 		const dir = paymentSortDir === "asc" ? 1 : -1;
 		return [...list].sort((a, b) => {
@@ -24278,6 +26197,8 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 		});
 	}, [
 		contractPayments,
+		subProjectsById,
+		projectsById,
 		paymentStageFilter,
 		paymentSearchQuery,
 		paymentSortKey,
@@ -24665,28 +26586,29 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", {
 													value: "",
 													children: "— None (Standalone / Original Contract) —"
-												}), candidateParentContracts.map((c) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", {
-													value: c.contractId,
-													children: [
-														c.contractId,
-														" (",
-														c.tcpId || "TCP",
-														") ·",
-														" ",
-														c.subProjectCode,
-														" · ",
-														c.contractorCode,
-														" ·",
-														" ",
-														formatCurrency(c.tcpAmount)
-													]
-												}, c.contractId))]
+												}), candidateParentContracts.map((c) => {
+													const pName = projectsById.get(c.projectId)?.projectName || "";
+													const sName = subProjectsById.get(c.subProjectId)?.subProjectName || c.subProjectName;
+													return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", {
+														value: c.contractId,
+														children: [
+															pName ? `${pName} — ` : "",
+															sName,
+															" · ",
+															c.contractorName,
+															" ·",
+															" ",
+															formatCurrency(c.tcpAmount)
+														]
+													}, c.contractId);
+												})]
 											}),
 											selectedParentContract && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-												className: "mt-1 text-xs text-blue-700 font-mono",
+												className: "mt-1 text-xs text-blue-700",
 												children: [
-													"Linked to ",
-													selectedParentContract.contractId,
+													"Linked to",
+													" ",
+													selectedParentContract.subProjectName,
 													" (",
 													selectedParentContract.contractorName,
 													")"
@@ -24720,18 +26642,13 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("option", {
 											value: "",
 											children: "— Select Sub-Project —"
-										}), subProjects.map((sp) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", {
-											value: sp.subProjectId,
-											children: [
-												sp.subProjectCode,
-												" — ",
-												sp.subProjectName,
-												" (Main:",
-												" ",
-												sp.mainProjectCode,
-												")"
-											]
-										}, sp.subProjectId))]
+										}), subProjects.map((sp) => {
+											const parentProj = projectsById.get(sp.projectId);
+											return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", {
+												value: sp.subProjectId,
+												children: [parentProj?.projectName ? `${parentProj.projectName} — ` : "", sp.subProjectName]
+											}, sp.subProjectId);
+										})]
 									})]
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
@@ -25250,17 +27167,17 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 						className: "border-b border-slate-200 px-6 py-4 space-y-4",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							className: "flex flex-col lg:flex-row lg:items-center justify-between gap-4",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
-								className: "text-base font-bold text-slate-900",
-								children: "Awarded Contracts, Modification Lineage & Retention / BIR Withholding Tracker"
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-								className: "text-xs text-slate-500",
-								children: [
-									"Click any contract row to expand its Payment Requests (RFP), Cheque Vouchers (CV), Contractor Receipts (OR/CR/Invoice), or click ",
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Modify / Takeover" }),
-									" to link an escalation or takeover contract."
-								]
-							})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center gap-1.5",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+									className: "text-sm font-bold text-slate-900",
+									children: "Contracts & Rollups"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "inline-flex text-slate-400 hover:text-slate-600 cursor-help",
+									title: "Awarded contracts, modification lineage, retention holdbacks & BIR withholding tracker. Click any contract row to expand its Payment Requests (RFP), Cheque Vouchers (CV), and Contractor Receipts, or click Modify / Takeover to link an escalation or takeover contract.",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Info, { className: "h-3.5 w-3.5" })
+								})]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 								className: "flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1",
 								children: ["ALL", ...CONTRACT_STATUS_OPTIONS].map((stOpt) => /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 									type: "button",
@@ -25295,14 +27212,13 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 												subProjects.length,
 												")"
 											]
-										}), subProjects.map((sp) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", {
-											value: sp.subProjectId,
-											children: [
-												sp.subProjectCode,
-												" — ",
-												sp.subProjectName
-											]
-										}, sp.subProjectId))]
+										}), subProjects.map((sp) => {
+											const parentProj = projectsById.get(sp.projectId);
+											return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", {
+												value: sp.subProjectId,
+												children: [sp.subProjectName, parentProj?.projectName ? ` (${parentProj.projectName})` : ""]
+											}, sp.subProjectId);
+										})]
 									})
 								}),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
@@ -25349,15 +27265,17 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 						className: "overflow-x-auto",
 						children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("table", {
-							className: "w-full table-fixed text-left border-collapse",
+							className: "w-full min-w-[920px] table-fixed text-left border-collapse",
 							children: [
 								/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("colgroup", { children: [
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { className: "w-[34%]" }),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { className: "w-[13%]" }),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { className: "w-[13%]" }),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { className: "w-[13%]" }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { className: "w-[16%]" }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { className: "w-[16%]" }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { className: "w-[14%]" }),
 									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { className: "w-[11%]" }),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { className: "w-[16%]" })
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { className: "w-[10%]" }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { className: "w-[10%]" }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { className: "w-[9%]" }),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("col", { className: "w-[14%]" })
 								] }),
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
 									className: "border-b border-slate-300 bg-slate-100 text-xs font-semibold text-slate-700",
@@ -25366,9 +27284,27 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 											className: "py-2.5 px-3",
 											children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 												type: "button",
+												onClick: () => toggleContractSort("project"),
+												className: "inline-flex items-center gap-1 hover:text-slate-900",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Project Name" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
+											})
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+											className: "py-2.5 px-3",
+											children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+												type: "button",
 												onClick: () => toggleContractSort("subProject"),
 												className: "inline-flex items-center gap-1 hover:text-slate-900",
-												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Project & Contractor" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Sub-Project" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
+											})
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+											className: "py-2.5 px-3",
+											children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+												type: "button",
+												onClick: () => toggleContractSort("contractor"),
+												className: "inline-flex items-center gap-1 hover:text-slate-900",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Contractor" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ArrowUpDown, { className: "h-3 w-3 opacity-60" })]
 											})
 										}),
 										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
@@ -25416,7 +27352,7 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("tbody", {
 									className: "divide-y divide-slate-200 text-xs",
 									children: paginatedContracts.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tr", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-										colSpan: 6,
+										colSpan: 8,
 										className: "py-12 px-6 text-center text-slate-500",
 										children: "No TCP contracts found matching your filter criteria."
 									}) }) : paginatedContracts.map((record) => {
@@ -25440,45 +27376,49 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 											remainingDeductibleBalance: 0,
 											payments: []
 										};
+										const parentProj = projectsById.get(record.projectId);
+										const linkedSub = subProjectsById.get(record.subProjectId);
+										const resolvedProjectName = parentProj?.projectName || record.projectId || "—";
+										const resolvedSubName = record.subProjectName || linkedSub?.subProjectName || record.subProjectId || "—";
 										return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
 											className: `transition-colors hover:bg-slate-50 ${record.contractStatus === "CANCEL" ? "opacity-65" : ""}`,
 											children: [
 												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
 													onClick: () => openContractDetailsModal(record.contractId),
 													className: "py-3 px-3 cursor-pointer align-top",
-													children: [
-														/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-															className: "flex flex-wrap items-center gap-1.5",
-															children: [
-																/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-																	className: "font-mono font-bold text-slate-900 break-words",
-																	children: record.subProjectCode
-																}),
-																/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-																	className: "font-sans text-[11px] text-slate-500",
-																	children: [
-																		"(",
-																		record.mainProjectCode,
-																		")"
-																	]
-																}),
-																/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-																	className: "rounded bg-blue-50 border border-blue-200 px-1.5 py-0.5 text-[10px] font-semibold text-blue-800",
-																	children: record.tcpType
-																})
-															]
-														}),
-														/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-															className: "text-xs text-slate-800 font-semibold mt-0.5 truncate",
-															title: `${record.contractorCode} · ${record.contractorName}`,
-															children: record.contractorName
-														}),
-														record.remarks && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-															className: "text-[11px] text-slate-500 mt-0.5 truncate",
-															title: record.remarks,
-															children: record.remarks
-														})
-													]
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+														className: "font-semibold text-slate-900 truncate",
+														title: resolvedProjectName,
+														children: resolvedProjectName
+													}), parentProj?.siteName && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+														className: "text-[11px] text-slate-500 mt-0.5 truncate",
+														title: parentProj.siteName,
+														children: parentProj.siteName
+													})]
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
+													onClick: () => openContractDetailsModal(record.contractId),
+													className: "py-3 px-3 cursor-pointer align-top",
+													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+														className: "font-medium text-slate-900 truncate",
+														title: resolvedSubName,
+														children: resolvedSubName
+													}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+														className: "text-[11px] text-slate-500 mt-0.5 truncate",
+														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+															className: "font-medium text-blue-700",
+															children: record.tcpType
+														}), record.remarks ? ` · ${record.remarks}` : ""]
+													})]
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+													onClick: () => openContractDetailsModal(record.contractId),
+													className: "py-3 px-3 cursor-pointer align-top",
+													children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+														className: "font-medium text-slate-800 truncate",
+														title: `${record.contractorName} (${record.contractorCode})`,
+														children: record.contractorName || record.contractorCode
+													})
 												}),
 												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
 													className: "py-3 px-3 text-right font-mono tabular-nums align-top",
@@ -25499,7 +27439,7 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 														className: "font-semibold text-emerald-700",
 														children: formatCurrency(rollup.receivedGrossDeducted)
-													}), rollup.inFlightRFPAmount > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+													}), rollup.inFlightRFPAmount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 														className: "text-[11px] text-amber-700 mt-0.5",
 														children: [
 															"+",
@@ -25507,7 +27447,14 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 															" ",
 															"req."
 														]
-													})]
+													}) : rollup.payments.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+														className: "text-[11px] text-slate-500 mt-0.5",
+														children: [
+															rollup.payments.length,
+															" ",
+															rollup.payments.length === 1 ? "entry" : "entries"
+														]
+													}) : null]
 												}),
 												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
 													className: "py-3 px-3 text-right font-mono tabular-nums align-top",
@@ -25543,18 +27490,18 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
 													className: "py-3 px-3 text-right align-top",
 													children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-														className: "flex flex-wrap items-center justify-end gap-1.5",
+														className: "inline-flex flex-nowrap items-center justify-end gap-1.5",
 														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 															type: "button",
 															onClick: () => openContractDetailsModal(record.contractId),
-															className: "inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100 whitespace-nowrap",
+															className: "inline-flex items-center justify-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0",
 															title: "View full contract details, terms, BIR tax, retention holdback, actions, and payment history",
-															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Eye, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: ["Details", rollup.payments.length > 0 ? ` (${rollup.payments.length})` : ""] })]
+															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Eye, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Details" })]
 														}), paymentsPermission.add && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 															type: "button",
 															onClick: () => openNewRfpModal(record),
 															disabled: record.contractStatus === "CANCEL",
-															className: "inline-flex items-center gap-1 rounded bg-slate-900 px-2 py-1 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-40 whitespace-nowrap",
+															className: "inline-flex items-center justify-center gap-1 rounded-md bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-slate-800 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0",
 															title: "Create New RFP for this Contract",
 															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Plus, { className: "h-3 w-3" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "RFP" })]
 														})]
@@ -25632,22 +27579,17 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 						className: "border-b border-slate-200 px-6 py-4 space-y-4",
 						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							className: "flex flex-col lg:flex-row lg:items-center justify-between gap-4",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
-								className: "text-base font-bold text-slate-900",
-								children: "Master Contract Payments Ledger (RFP → Cheque CV → Contractor Receipt)"
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-								className: "text-xs text-slate-500",
-								children: [
-									"Synced with the",
-									" ",
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-										className: "font-mono font-medium text-slate-800",
-										children: SHEET_NAMES.CONTRACT_PAYMENTS
-									}),
-									" ",
-									"sheet tab."
-								]
-							})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center gap-1.5",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+									className: "text-sm font-bold text-slate-900",
+									children: "Payments Ledger"
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "inline-flex text-slate-400 hover:text-slate-600 cursor-help",
+									title: `Master Contract Payments Ledger (RFP → Cheque CV → Contractor Receipt), synced with the ${SHEET_NAMES.CONTRACT_PAYMENTS} sheet tab.`,
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Info, { className: "h-3.5 w-3.5" })
+								})]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 								className: "flex flex-wrap items-center gap-1 rounded-lg bg-slate-100 p-1",
 								children: [
 									"ALL",
@@ -25765,26 +27707,19 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 												]
 											})]
 										}),
-										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("td", {
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
 											className: "py-3 px-3 max-w-xs",
-											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-												className: "font-mono font-semibold text-slate-900 truncate",
-												children: [
-													p.subProjectCode,
-													" ",
-													/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-														className: "font-normal text-slate-500",
-														children: [
-															"(",
-															p.mainProjectCode,
-															")"
-														]
-													})
-												]
-											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-												className: "text-xs text-slate-700 truncate",
-												children: p.rfpPayee
-											})]
+											children: (() => {
+												const sp = subProjectsById.get(p.subProjectId);
+												const prj = projectsById.get(p.projectId || sp?.projectId || "");
+												return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+													className: "font-semibold text-slate-900 truncate",
+													children: sp?.subProjectName || "Sub-Project"
+												}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+													className: "text-xs text-slate-500 truncate",
+													children: [prj?.projectName ? `${prj.projectName} · ` : "", p.rfpPayee || p.contractorName]
+												})] });
+											})()
 										}),
 										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
 											className: "py-3 px-3 text-right font-mono font-semibold text-slate-900 tabular-nums whitespace-nowrap",
@@ -25816,7 +27751,7 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 											children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 												type: "button",
 												onClick: () => setDetailPaymentId(p.paymentId),
-												className: "inline-flex items-center gap-1 rounded border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-100",
+												className: "inline-flex items-center justify-center gap-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 transition-colors whitespace-nowrap shrink-0",
 												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Eye, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Details" })]
 											})
 										})
@@ -25911,8 +27846,9 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 									" ",
 									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 										className: "font-mono font-semibold text-slate-800",
-										children: rfpModalContract.subProjectCode
+										children: rfpModalContract.subProjectId
 									}),
+									rfpModalContract.subProjectName ? ` (${rfpModalContract.subProjectName})` : "",
 									" ",
 									"· Contractor: ",
 									rfpModalContract.contractorName
@@ -26700,16 +28636,8 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 										className: "flex flex-wrap items-center gap-2",
 										children: [
 											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
-												className: "text-base font-bold text-slate-900 font-mono",
-												children: record.subProjectCode
-											}),
-											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-												className: "text-xs text-slate-500",
-												children: [
-													"(",
-													record.mainProjectCode,
-													")"
-												]
+												className: "text-base font-bold text-slate-900",
+												children: subProjectsById.get(record.subProjectId)?.subProjectName || record.subProjectName || "Sub-Project"
 											}),
 											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
 												className: "rounded bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-semibold text-blue-800",
@@ -26724,18 +28652,17 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
 										className: "mt-1 text-xs text-slate-700 font-medium",
 										children: [
-											record.contractorCode,
-											" · ",
-											record.contractorName,
+											projectsById.get(record.projectId)?.projectName ? `${projectsById.get(record.projectId)?.projectName} · ` : "",
+											record.contractorName || record.contractorCode,
 											record.awardDate ? ` · Awarded ${record.awardDate}` : ""
 										]
 									}),
 									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
 										className: "mt-0.5 text-[11px] text-slate-500 font-mono",
 										children: [
-											"Contract Ref: ",
+											"Contract ID: ",
 											record.contractId,
-											record.tcpId ? ` · TCP: ${record.tcpId}` : "",
+											record.tcpId ? ` · TCP ID: ${record.tcpId}` : "",
 											record.parentContractId ? ` · Modifies: ${record.parentContractId}` : ""
 										]
 									}),
@@ -27039,8 +28966,12 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 										children: [
 											"No payment requests (RFPs) recorded for",
 											" ",
-											record.subProjectCode,
-											" yet."
+											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+												className: "font-semibold",
+												children: subProjectsById.get(record.subProjectId)?.subProjectName || record.subProjectName
+											}),
+											" ",
+											"yet."
 										]
 									}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 										className: "divide-y divide-slate-200 rounded-lg border border-slate-200",
@@ -27186,17 +29117,27 @@ var ContractsTCPView = ({ subProjects, contractors, contractsTCP, contractPaymen
 											children: PAYMENT_STAGE_STATUS_LABELS[p.paymentStatus]
 										})
 									]
-								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-									className: "mt-1 text-xs text-slate-600 font-mono",
-									children: [
-										p.paymentId,
-										" · ",
-										p.subProjectCode,
-										" (",
-										p.mainProjectCode,
-										") · Contract ",
-										p.contractId
-									]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+									className: "mt-1 text-xs text-slate-600",
+									children: (() => {
+										const sp = subProjectsById.get(p.subProjectId);
+										const prj = projectsById.get(p.projectId || sp?.projectId || "");
+										return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [
+											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: prj?.projectName || "Project" }),
+											" · ",
+											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: sp?.subProjectName || "Sub-Project" }),
+											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+												className: "font-mono text-slate-400",
+												children: [
+													" ",
+													"· ",
+													p.paymentId,
+													" · ",
+													p.contractId
+												]
+											})
+										] });
+									})()
 								})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
 									type: "button",
 									onClick: () => setDetailPaymentId(null),
@@ -28636,25 +30577,17 @@ var HostingPackagesPanel = ({ spreadsheetId, appsScriptUrl, connectionMode, shee
 				className: "rounded-xl border border-slate-200 bg-white p-5 space-y-4",
 				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 					className: "flex flex-col md:flex-row md:items-center justify-between gap-3",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
-						className: "text-base font-bold text-slate-900",
-						children: "Self-Contained Deployment Packages"
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-						className: "mt-0.5 text-xs text-slate-500",
-						children: [
-							"Export 100% portable ZIP packages with zero external CDNs, local relative ",
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", {
-								className: "font-mono",
-								children: "./"
-							}),
-							" asset paths, and bundled ",
-							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", {
-								className: "font-mono",
-								children: "google-apps-script/Code.gs"
-							}),
-							"."
-						]
-					})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center gap-1.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+							className: "text-sm font-bold text-slate-900",
+							children: "Deployment Packages"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "inline-flex text-slate-400 hover:text-slate-600 cursor-help shrink-0",
+							title: "Export 100% portable ZIP packages with zero external CDNs, local relative ./ asset paths, and bundled google-apps-script/Code.gs.",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Info, { className: "h-3.5 w-3.5" })
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 						type: "button",
 						onClick: () => handleCopy("share-link", shareableLink),
 						className: "inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 shrink-0",
@@ -28848,7 +30781,7 @@ var HostingPackagesPanel = ({ spreadsheetId, appsScriptUrl, connectionMode, shee
 	});
 };
 // src/components/MaintenanceTabView.tsx
-var MaintenanceTabView = ({ projectTypes, projects, sites, subProjects, contractors, contractsTCP, contractPaymentsCount, userAccounts, activeUser, adminPermission, initialSubSection = "accounts_dashboard", spreadsheetId, sheetData, spreadsheetTitle, spreadsheetUrl, existingSheets, missingSheets, lastSyncedAt, connectionMode, appsScriptUrl, isLoadingSheet, onForceSync, onOpenConnectionModal, onInitializeSchema, onAddProjectType, onUpdateProjectType, onDeleteProjectType, onSelectActiveUser, onCreateUserAccount, onUpdateUserAccount, onDeleteUserAccount, onOpenProfileModal, requestConfirmation }) => {
+var MaintenanceTabView = ({ projectTypes, projects, sites, subProjects, contractors, contractsTCP, contractPaymentsCount, userAccounts, activeUser, adminPermission, initialSubSection = "accounts_dashboard", spreadsheetId, sheetData, spreadsheetUrl, existingSheets, missingSheets, lastSyncedAt, connectionMode, appsScriptUrl, isLoadingSheet, onForceSync, onOpenConnectionModal, onInitializeSchema, onMigrateSchema, isMigratingSchema = false, onRunReadWriteDiagnostic, onAddProjectType, onUpdateProjectType, onDeleteProjectType, onSelectActiveUser, onCreateUserAccount, onUpdateUserAccount, onDeleteUserAccount, onOpenProfileModal, requestConfirmation }) => {
 	const [activeSubSection, setActiveSubSection] = (0, import_react.useState)(initialSubSection);
 	(0, import_react.useEffect)(() => {
 		setActiveSubSection(initialSubSection);
@@ -28860,6 +30793,51 @@ var MaintenanceTabView = ({ projectTypes, projects, sites, subProjects, contract
 	const [typeDescription, setTypeDescription] = (0, import_react.useState)("");
 	const [typeActive, setTypeActive] = (0, import_react.useState)(true);
 	const [typeError, setTypeError] = (0, import_react.useState)(null);
+	const [lastMigrationReport, setLastMigrationReport] = (0, import_react.useState)(null);
+	const [diagnosticResult, setDiagnosticResult] = (0, import_react.useState)(null);
+	const [diagnosticError, setDiagnosticError] = (0, import_react.useState)(null);
+	const [isRunningDiagnostic, setIsRunningDiagnostic] = (0, import_react.useState)(false);
+	const handleRunDiagnostic = async (includeWriteTest) => {
+		if (!onRunReadWriteDiagnostic) return;
+		setIsRunningDiagnostic(true);
+		setDiagnosticError(null);
+		try {
+			const result = await onRunReadWriteDiagnostic(includeWriteTest);
+			setDiagnosticResult(result);
+		} catch (err) {
+			setDiagnosticError(err instanceof Error ? err.message : "Diagnostic test failed.");
+		} finally {
+			setIsRunningDiagnostic(false);
+		}
+	};
+	const schemaMigrationStatus = sheetData?.schemaMigration;
+	const handleRequestMigrateSchema = () => {
+		if (!onMigrateSchema) return;
+		requestConfirmation({
+			title: "Migrate Populated Sheets & Delete Blank Columns (V3.1)",
+			description: "Safely reorganizes all 8 worksheets by matching existing column headers so 100% of populated rows and kept columns are preserved. Removes retired legacy columns (MainProjectCode, SubProjectCode), automatically deletes interior and trailing blank columns, backfills any missing ProjectID/SubProjectID/ContractID/PaymentID values, and preserves custom columns.",
+			sheetName: "All 8 worksheets (Sites, ProjectTypes, Projects, SubProjects, Contractors, ContractsTCP, ContractPayments, UserAccounts)",
+			details: [
+				{
+					label: "Data Safety Guarantee",
+					value: "Header-based row remapping under LockService (zero row loss)"
+				},
+				{
+					label: "Columns Retired & Cleaned",
+					value: "MainProjectCode, SubProjectCode + all empty interior/trailing columns"
+				},
+				{
+					label: "Automatic ID Backfill",
+					value: "Backfills missing ProjectID, SubProjectID, ContractID, PaymentID"
+				}
+			],
+			confirmLabel: "Run Safe Migration & Delete Blank Columns",
+			onConfirm: async () => {
+				const report = await onMigrateSchema();
+				setLastMigrationReport(report || []);
+			}
+		});
+	};
 	const projectCountByType = (0, import_react.useMemo)(() => {
 		const map = {};
 		for (const p of projects) {
@@ -29031,35 +31009,6 @@ var MaintenanceTabView = ({ projectTypes, projects, sites, subProjects, contract
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 		className: "space-y-5",
 		children: [
-			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-				className: "flex flex-wrap items-center gap-2 border-b border-slate-200 pb-3",
-				children: [
-					{
-						id: "accounts_dashboard",
-						label: "Users & Access Matrix",
-						icon: Shield
-					},
-					{
-						id: "backend_and_maintenance",
-						label: "Google Sheet, Schema & Project Types",
-						icon: SlidersVertical
-					},
-					{
-						id: "hosting_packages",
-						label: "Export Deployment ZIPs",
-						icon: Globe
-					}
-				].map((tab) => {
-					const Icon = tab.icon;
-					const active = activeSubSection === tab.id;
-					return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-						type: "button",
-						onClick: () => setActiveSubSection(tab.id),
-						className: `inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors ${active ? "bg-slate-900 text-white" : "border border-slate-200 bg-white text-slate-700 hover:bg-slate-50"}`,
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Icon, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: tab.label })]
-					}, tab.id);
-				})
-			}),
 			activeSubSection === "accounts_dashboard" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(AdminAccountManagementDashboard, {
 				userAccounts,
 				activeUser,
@@ -29073,226 +31022,504 @@ var MaintenanceTabView = ({ projectTypes, projects, sites, subProjects, contract
 			}),
 			activeSubSection === "backend_and_maintenance" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 				className: "space-y-5",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "rounded-xl border border-slate-200 bg-white p-5 space-y-4",
-					children: [
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "flex flex-col md:flex-row md:items-center justify-between gap-3",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex items-center gap-2",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Database, { className: "h-4 w-4 text-slate-600" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
-									className: "text-base font-bold text-slate-900",
-									children: "Google Sheet Database Status"
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "rounded-xl border border-slate-200 bg-white p-5 space-y-4",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex flex-col md:flex-row md:items-center justify-between gap-3",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex items-center gap-2 min-w-0",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Database, { className: "h-4 w-4 text-slate-600 shrink-0" }),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+											className: "text-sm font-bold text-slate-900",
+											children: "Google Sheet Database"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "inline-flex text-slate-400 hover:text-slate-600 cursor-help shrink-0",
+											title: `Spreadsheet ID: ${spreadsheetId} · Last Synced: ${formatSyncTimestamp(lastSyncedAt)}`,
+											children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Info, { className: "h-3.5 w-3.5" })
+										})
+									]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex flex-wrap items-center gap-2 shrink-0",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+											type: "button",
+											onClick: onOpenConnectionModal,
+											className: "inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Link2, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Sheet Connection" })]
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+											type: "button",
+											disabled: isLoadingSheet,
+											onClick: onForceSync,
+											className: "inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: `h-3.5 w-3.5 ${isLoadingSheet ? "animate-spin" : ""}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Sync Now" })]
+										}),
+										spreadsheetUrl.startsWith("https://") && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("a", {
+											href: spreadsheetUrl,
+											target: "_blank",
+											rel: "noreferrer",
+											className: "inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Open Sheet" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ExternalLink, { className: "h-3.5 w-3.5" })]
+										})
+									]
 								})]
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-								className: "mt-1 text-xs text-slate-500",
-								children: [
-									spreadsheetTitle,
-									" · Spreadsheet ID:",
-									" ",
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("code", {
-										className: "font-mono font-semibold text-slate-700",
-										children: spreadsheetId
-									}),
-									" ",
-									"· Last Synced: ",
-									formatSyncTimestamp(lastSyncedAt)
-								]
-							})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex flex-wrap items-center gap-2 shrink-0",
-								children: [
-									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "grid grid-cols-2 sm:grid-cols-4 gap-2.5",
+								children: worksheetCounts.map((ws) => {
+									const exists = existingSheets.includes(ws.name);
+									return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: `rounded-lg border px-3 py-2.5 text-xs ${exists ? "border-slate-200 bg-slate-50/70" : "border-amber-200 bg-amber-50"}`,
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex items-center justify-between gap-1",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+												className: "font-mono font-semibold text-slate-900 truncate",
+												children: ws.name
+											}), exists ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, { className: "h-3.5 w-3.5 text-emerald-600 shrink-0" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleAlert, { className: "h-3.5 w-3.5 text-amber-600 shrink-0" })]
+										}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+											className: "mt-1 text-slate-500 tabular-nums",
+											children: exists ? `${ws.count} rows` : "Missing tab"
+										})]
+									}, ws.name);
+								})
+							}),
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4 text-xs",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "text-slate-600",
+									children: [
+										"Mode:",
+										" ",
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+											className: "text-slate-900",
+											children: connectionMode === "apps_script" ? "Apps Script Bridge (Read & Write)" : connectionMode === "dev_sandbox" ? "Dev Sandbox (Browser Local)" : "Read-Only CSV Feed"
+										}),
+										sheetData?.apiVersion && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+											className: "ml-2 font-mono text-slate-500",
+											children: ["· Code.gs v", sheetData.apiVersion]
+										}),
+										missingSheets.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+											className: "ml-2 text-amber-700 font-medium",
+											children: ["· Missing: ", missingSheets.join(", ")]
+										})
+									]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex flex-wrap items-center gap-2",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 										type: "button",
-										onClick: onOpenConnectionModal,
+										onClick: () => onInitializeSchema(false),
 										className: "inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Link2, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Sheet Connection" })]
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Wrench, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Provision Headers Only" })]
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
 										type: "button",
-										disabled: isLoadingSheet,
-										onClick: onForceSync,
-										className: "inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: `h-3.5 w-3.5 ${isLoadingSheet ? "animate-spin" : ""}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Sync Now" })]
-									}),
-									spreadsheetUrl.startsWith("https://") && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("a", {
-										href: spreadsheetUrl,
-										target: "_blank",
-										rel: "noreferrer",
-										className: "inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Open Sheet" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ExternalLink, { className: "h-3.5 w-3.5" })]
-									})
-								]
-							})]
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-							className: "grid grid-cols-2 sm:grid-cols-4 gap-2.5",
-							children: worksheetCounts.map((ws) => {
-								const exists = existingSheets.includes(ws.name);
-								return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-									className: `rounded-lg border px-3 py-2.5 text-xs ${exists ? "border-slate-200 bg-slate-50/70" : "border-amber-200 bg-amber-50"}`,
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-										className: "flex items-center justify-between gap-1",
-										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-											className: "font-mono font-semibold text-slate-900 truncate",
-											children: ws.name
-										}), exists ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, { className: "h-3.5 w-3.5 text-emerald-600 shrink-0" }) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleAlert, { className: "h-3.5 w-3.5 text-amber-600 shrink-0" })]
-									}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-										className: "mt-1 text-slate-500 tabular-nums",
-										children: exists ? `${ws.count} rows` : "Missing tab"
+										onClick: () => onInitializeSchema(true),
+										className: "inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Wrench, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Provision & Seed Empty Tabs" })]
 									})]
-								}, ws.name);
-							})
-						}),
-						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4 text-xs",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "text-slate-600",
-								children: [
-									"Mode:",
-									" ",
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
-										className: "text-slate-900",
-										children: connectionMode === "apps_script" ? "Apps Script Bridge (Read & Write)" : connectionMode === "dev_sandbox" ? "Dev Sandbox (Browser Local)" : "Read-Only CSV Feed"
-									}),
-									missingSheets.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-										className: "ml-2 text-amber-700 font-medium",
-										children: ["· Missing: ", missingSheets.join(", ")]
-									})
-								]
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "flex flex-wrap items-center gap-2",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-									type: "button",
-									onClick: () => onInitializeSchema(false),
-									className: "inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Wrench, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Provision Headers Only" })]
-								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-									type: "button",
-									onClick: () => onInitializeSchema(true),
-									className: "inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800",
-									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Wrench, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Provision & Seed Empty Tabs" })]
 								})]
-							})]
-						})
-					]
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "rounded-xl border border-slate-200 bg-white overflow-hidden",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center justify-between border-b border-slate-200 bg-slate-50 px-5 py-3.5",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h3", {
-							className: "text-sm font-bold text-slate-900",
-							children: [
-								"Project Types Classification (",
-								projectTypes.length,
-								")"
-							]
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
-							className: "text-xs text-slate-500",
-							children: [
-								"Controls the middle segment of Main Project Codes (e.g. SITE-",
-								/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "ST7" }),
-								"-UNIT)."
-							]
-						})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-							type: "button",
-							disabled: !adminPermission.add,
-							onClick: openAddTypeDrawer,
-							className: "inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Plus, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Add Project Type" })]
-						})]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "overflow-x-auto",
-						children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("table", {
-							className: "w-full text-left text-sm border-collapse",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
-								className: "border-b border-slate-200 bg-white text-xs font-semibold uppercase tracking-wide text-slate-500",
-								children: [
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
-										className: "px-4 py-2.5",
-										children: "Type Code"
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
-										className: "px-4 py-2.5",
-										children: "Type Name"
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
-										className: "px-4 py-2.5",
-										children: "Description"
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
-										className: "px-4 py-2.5 text-right",
-										children: "Projects"
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
-										className: "px-4 py-2.5",
-										children: "Status"
-									}),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
-										className: "px-4 py-2.5 text-right",
-										children: "Actions"
+							})
+						]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "rounded-xl border border-slate-200 bg-white p-5 space-y-3",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex flex-col sm:flex-row sm:items-center justify-between gap-4",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex flex-wrap items-center gap-2",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Database, { className: "h-4 w-4 text-slate-800 shrink-0" }),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+											className: "text-sm font-bold text-slate-900",
+											children: "V3.1 ID-Referenced Schema & Migration"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "inline-flex text-slate-400 hover:text-slate-600 cursor-help shrink-0",
+											title: "Removes obsolete MainProjectCode and SubProjectCode columns, deletes blank interior & trailing columns across all 8 tabs, backfills missing IDs, and preserves 100% of existing row data. Requires Code.gs v3.1.0 deployed in Apps Script.",
+											children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Info, { className: "h-3.5 w-3.5" })
+										}),
+										schemaMigrationStatus?.needsMigration ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "rounded bg-amber-50 border border-amber-200 px-2 py-0.5 text-[11px] font-semibold text-amber-800",
+											children: "Legacy Columns Detected"
+										}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "rounded bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-semibold text-emerald-800",
+											children: "Schema Current"
+										})
+									]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									className: "flex items-center gap-2 shrink-0",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+										type: "button",
+										disabled: !onMigrateSchema || isMigratingSchema || connectionMode !== "apps_script" || !adminPermission.edit,
+										onClick: handleRequestMigrateSchema,
+										className: "inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-45 whitespace-nowrap",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: `h-3.5 w-3.5 ${isMigratingSchema ? "animate-spin" : ""}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: isMigratingSchema ? "Migrating & Cleaning..." : "Migrate & Clean Blank Cols" })]
 									})
-								]
-							}) }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tbody", {
-								className: "divide-y divide-slate-100",
-								children: projectTypes.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tr", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-									colSpan: 6,
-									className: "px-4 py-8 text-center text-xs text-slate-500",
-									children: "No project types configured yet."
-								}) }) : projectTypes.map((pt) => {
-									const used = projectCountByType[pt.typeCode.trim().toUpperCase()] || 0;
-									return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
-										className: "hover:bg-slate-50/80 transition-colors",
+								})]
+							}),
+							schemaMigrationStatus?.needsMigration && schemaMigrationStatus.legacySheets.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "rounded-lg border border-amber-200 bg-amber-50/70 px-4 py-3 text-xs text-amber-950 space-y-1.5",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "font-semibold flex items-center gap-1.5",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleAlert, { className: "h-3.5 w-3.5 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Worksheets ready for safe V3.1 migration & blank-column cleanup (live reads & writes remain safe before migrating):" })]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("ul", {
+									className: "list-disc pl-5 space-y-0.5 text-[11px]",
+									children: schemaMigrationStatus.legacySheets.map((item) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("li", { children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+											className: "font-mono",
+											children: item.sheetName
+										}),
+										item.legacyColumnsFound.length > 0 ? ` — retire: ${item.legacyColumnsFound.join(", ")}` : "",
+										item.missingColumns.length > 0 ? ` — add: ${item.missingColumns.join(", ")}` : "",
+										item.blankColumnsFound && item.blankColumnsFound > 0 ? ` — delete ${item.blankColumnsFound} blank column${item.blankColumnsFound === 1 ? "" : "s"}` : "",
+										item.orderChanged && item.legacyColumnsFound.length === 0 && item.missingColumns.length === 0 && !item.blankColumnsFound ? " — standardize column order" : ""
+									] }, item.sheetName))
+								})]
+							}),
+							lastMigrationReport && lastMigrationReport.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "rounded-lg border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-950 space-y-1.5",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "font-semibold flex items-center gap-1.5",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleCheck, { className: "h-3.5 w-3.5 shrink-0 text-emerald-700" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Schema Migration Completed — All Populated Rows Preserved" })]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+									className: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2 pt-1",
+									children: lastMigrationReport.map((r) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: "rounded border border-emerald-200/80 bg-white px-2.5 py-1.5 text-[11px]",
 										children: [
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-												className: "px-4 py-3 font-mono font-bold text-slate-900",
-												children: pt.typeCode
+											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+												className: "font-mono font-bold text-slate-900",
+												children: r.sheetName
 											}),
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-												className: "px-4 py-3 font-medium text-slate-900",
-												children: pt.typeName
+											/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "text-slate-600",
+												children: [
+													r.rowsPreserved,
+													" row",
+													r.rowsPreserved === 1 ? "" : "s",
+													" preserved ·",
+													" ",
+													/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+														className: "font-semibold",
+														children: r.status
+													})
+												]
 											}),
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-												className: "px-4 py-3 text-xs text-slate-600",
-												children: pt.description || "—"
+											r.removedColumns.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "text-slate-500",
+												children: ["Removed: ", r.removedColumns.join(", ")]
 											}),
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-												className: "px-4 py-3 text-right font-mono text-xs text-slate-700 tabular-nums",
-												children: used
+											typeof r.deletedBlankColumns === "number" && r.deletedBlankColumns > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "text-emerald-700 font-medium",
+												children: [
+													"Deleted ",
+													r.deletedBlankColumns,
+													" blank col",
+													r.deletedBlankColumns === 1 ? "" : "s"
+												]
 											}),
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-												className: "px-4 py-3",
-												children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-													className: `inline-block rounded px-2 py-0.5 text-xs font-semibold ${pt.active ? "bg-emerald-50 text-emerald-800 border border-emerald-200" : "bg-slate-100 text-slate-600 border border-slate-200"}`,
-													children: pt.active ? "Active" : "Disabled"
-												})
-											}),
-											/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
-												className: "px-4 py-3 text-right whitespace-nowrap",
-												children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-													className: "inline-flex items-center gap-1.5",
-													children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-														type: "button",
-														disabled: !adminPermission.edit,
-														onClick: () => openEditTypeDrawer(pt),
-														className: "inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40",
-														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PenLine, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Edit" })]
-													}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-														type: "button",
-														disabled: !adminPermission.edit || used > 0,
-														onClick: () => handleDeleteType(pt),
-														title: used > 0 ? `Used by ${used} project(s)` : "Delete type",
-														className: "inline-flex items-center rounded-md border border-slate-200 bg-white p-1.5 text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:opacity-35",
-														children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Trash2, { className: "h-3.5 w-3.5" })
-													})]
-												})
+											typeof r.backfilledIdsCount === "number" && r.backfilledIdsCount > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "text-blue-700 font-medium",
+												children: [
+													"Backfilled ",
+													r.backfilledIdsCount,
+													" missing ID",
+													r.backfilledIdsCount === 1 ? "" : "s"
+												]
 											})
 										]
-									}, pt.typeCode);
-								})
+									}, r.sheetName))
+								})]
+							})
+						]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "rounded-xl border border-slate-200 bg-white p-5 space-y-4",
+						children: [
+							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex flex-col sm:flex-row sm:items-center justify-between gap-4",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex flex-wrap items-center gap-2",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Activity, { className: "h-4 w-4 text-slate-800 shrink-0" }),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h3", {
+											className: "text-sm font-bold text-slate-900",
+											children: "Read & Write Diagnostic"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+											className: "inline-flex text-slate-400 hover:text-slate-600 cursor-help shrink-0",
+											title: "Inspects raw worksheet rows vs. parsed app records across all 8 tabs to detect header mismatches, blank columns, or unmapped rows. Full Read & Write test also runs a self-cleaning append → verify → update → delete probe on a temporary TEST-RW-* row in Sites.",
+											children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Info, { className: "h-3.5 w-3.5" })
+										})
+									]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+									className: "flex flex-wrap items-center gap-2 shrink-0",
+									children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+										type: "button",
+										disabled: !onRunReadWriteDiagnostic || isRunningDiagnostic || connectionMode !== "apps_script",
+										onClick: () => void handleRunDiagnostic(false),
+										className: "inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-45 whitespace-nowrap",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Play, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: isRunningDiagnostic ? "Testing..." : "Run Read Inspection" })]
+									}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+										type: "button",
+										disabled: !onRunReadWriteDiagnostic || isRunningDiagnostic || connectionMode !== "apps_script" || !adminPermission.edit,
+										onClick: () => void handleRunDiagnostic(true),
+										className: "inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-45 whitespace-nowrap",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Activity, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: isRunningDiagnostic ? "Running Test..." : "Run Read & Write Test (Safe)" })]
+									})]
+								})]
+							}),
+							diagnosticError && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-xs text-red-800",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(CircleAlert, { className: "h-4 w-4 text-red-600 shrink-0 mt-0.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: diagnosticError })]
+							}),
+							diagnosticResult && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "space-y-3 border-t border-slate-100 pt-3",
+								children: [
+									/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+										className: "flex flex-wrap items-center justify-between gap-2 text-xs",
+										children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: "flex flex-wrap items-center gap-2",
+											children: [
+												/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+													className: `rounded border px-2 py-0.5 font-semibold ${diagnosticResult.readOk ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-amber-200 bg-amber-50 text-amber-800"}`,
+													children: [
+														"Read: ",
+														diagnosticResult.readOk ? "PASS (100% Rows Mapped)" : "ATTENTION NEEDED",
+														" (",
+														diagnosticResult.readLatencyMs,
+														"ms)"
+													]
+												}),
+												diagnosticResult.writeTestAttempted && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+													className: `rounded border px-2 py-0.5 font-semibold ${diagnosticResult.writeTestPassed ? "border-emerald-200 bg-emerald-50 text-emerald-800" : "border-red-200 bg-red-50 text-red-800"}`,
+													children: ["Write Round-Trip: ", diagnosticResult.writeTestPassed ? "PASS (Auto-Cleaned)" : "FAILED"]
+												}),
+												diagnosticResult.apiVersion && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+													className: "font-mono text-slate-500",
+													children: ["Code.gs v", diagnosticResult.apiVersion]
+												})
+											]
+										}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+											className: "text-[11px] font-mono text-slate-500",
+											children: ["Tested ", formatSyncTimestamp(diagnosticResult.executedAt)]
+										})]
+									}),
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+										className: "overflow-x-auto rounded-lg border border-slate-200",
+										children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("table", {
+											className: "w-full text-left text-xs border-collapse",
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
+												className: "border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-500",
+												children: [
+													/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+														className: "px-3 py-2",
+														children: "Worksheet"
+													}),
+													/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+														className: "px-3 py-2 text-right",
+														children: "Raw Sheet Rows"
+													}),
+													/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+														className: "px-3 py-2 text-right",
+														children: "Parsed App Rows"
+													}),
+													/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+														className: "px-3 py-2 text-right",
+														children: "Blank Cols"
+													}),
+													/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+														className: "px-3 py-2",
+														children: "Live Headers / Status"
+													})
+												]
+											}) }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tbody", {
+												className: "divide-y divide-slate-100",
+												children: diagnosticResult.tabReports.map((tab) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
+													className: "hover:bg-slate-50/70",
+													children: [
+														/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+															className: "px-3 py-2 font-mono font-semibold text-slate-900 whitespace-nowrap",
+															children: tab.sheetName
+														}),
+														/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+															className: "px-3 py-2 text-right font-mono tabular-nums text-slate-700",
+															children: tab.rawDataRows
+														}),
+														/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+															className: "px-3 py-2 text-right font-mono tabular-nums font-semibold text-slate-900",
+															children: tab.parsedRows
+														}),
+														/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+															className: "px-3 py-2 text-right font-mono tabular-nums",
+															children: tab.blankHeaderColumns > 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																className: "text-amber-700 font-semibold",
+																children: tab.blankHeaderColumns
+															}) : /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																className: "text-emerald-700",
+																children: "0"
+															})
+														}),
+														/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+															className: "px-3 py-2 text-[11px] text-slate-600",
+															children: tab.warning ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+																className: "text-amber-800 font-medium",
+																children: tab.warning
+															}) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+																className: "font-mono text-slate-500",
+																children: [tab.liveHeaders.slice(0, 6).join(", "), tab.liveHeaders.length > 6 ? ` (+${tab.liveHeaders.length - 6} cols)` : ""]
+															})
+														})
+													]
+												}, tab.sheetName))
+											})]
+										})
+									}),
+									diagnosticResult.writeSteps.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+										className: "grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2",
+										children: diagnosticResult.writeSteps.map((s) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+											className: `rounded-lg border px-2.5 py-2 text-[11px] ${s.ok ? "border-emerald-200 bg-emerald-50/60 text-emerald-950" : "border-red-200 bg-red-50 text-red-900"}`,
+											children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+												className: "font-semibold flex items-center justify-between gap-1",
+												children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+													className: "truncate",
+													children: s.step
+												}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+													className: "font-mono text-[10px] opacity-75",
+													children: [s.latencyMs, "ms"]
+												})]
+											}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+												className: "mt-0.5 opacity-85",
+												children: s.detail
+											})]
+										}, s.step))
+									})
+								]
+							})
+						]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "rounded-xl border border-slate-200 bg-white overflow-hidden",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-between border-b border-slate-200 bg-slate-50 px-5 py-3.5",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+								className: "flex items-center gap-1.5",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("h3", {
+									className: "text-sm font-bold text-slate-900",
+									children: [
+										"Project Types (",
+										projectTypes.length,
+										")"
+									]
+								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+									className: "inline-flex text-slate-400 hover:text-slate-600 cursor-help",
+									title: "Categorizes projects by discipline or work package. Full Type Names are displayed across Projects and Reports.",
+									children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Info, { className: "h-3.5 w-3.5" })
+								})]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+								type: "button",
+								disabled: !adminPermission.add,
+								onClick: openAddTypeDrawer,
+								className: "inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Plus, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Add Project Type" })]
 							})]
-						})
-					})]
-				})]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+							className: "overflow-x-auto",
+							children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("table", {
+								className: "w-full text-left text-sm border-collapse",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("thead", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
+									className: "border-b border-slate-200 bg-white text-xs font-semibold uppercase tracking-wide text-slate-500",
+									children: [
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+											className: "px-4 py-2.5",
+											children: "Type Code"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+											className: "px-4 py-2.5",
+											children: "Type Name"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+											className: "px-4 py-2.5",
+											children: "Description"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+											className: "px-4 py-2.5 text-right",
+											children: "Projects"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+											className: "px-4 py-2.5",
+											children: "Status"
+										}),
+										/* @__PURE__ */ (0, import_jsx_runtime.jsx)("th", {
+											className: "px-4 py-2.5 text-right",
+											children: "Actions"
+										})
+									]
+								}) }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tbody", {
+									className: "divide-y divide-slate-100",
+									children: projectTypes.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime.jsx)("tr", { children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+										colSpan: 6,
+										className: "px-4 py-8 text-center text-xs text-slate-500",
+										children: "No project types configured yet."
+									}) }) : projectTypes.map((pt) => {
+										const used = projectCountByType[pt.typeCode.trim().toUpperCase()] || 0;
+										return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("tr", {
+											className: "hover:bg-slate-50/80 transition-colors",
+											children: [
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+													className: "px-4 py-3 font-mono font-bold text-slate-900",
+													children: pt.typeCode
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+													className: "px-4 py-3 font-medium text-slate-900",
+													children: pt.typeName
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+													className: "px-4 py-3 text-xs text-slate-600",
+													children: pt.description || "—"
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+													className: "px-4 py-3 text-right font-mono text-xs text-slate-700 tabular-nums",
+													children: used
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+													className: "px-4 py-3",
+													children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+														className: `inline-block rounded px-2 py-0.5 text-xs font-semibold ${pt.active ? "bg-emerald-50 text-emerald-800 border border-emerald-200" : "bg-slate-100 text-slate-600 border border-slate-200"}`,
+														children: pt.active ? "Active" : "Disabled"
+													})
+												}),
+												/* @__PURE__ */ (0, import_jsx_runtime.jsx)("td", {
+													className: "px-4 py-3 text-right whitespace-nowrap",
+													children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+														className: "inline-flex items-center gap-1.5",
+														children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
+															type: "button",
+															disabled: !adminPermission.edit,
+															onClick: () => openEditTypeDrawer(pt),
+															className: "inline-flex items-center gap-1 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-40",
+															children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(PenLine, { className: "h-3.5 w-3.5" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Edit" })]
+														}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+															type: "button",
+															disabled: !adminPermission.edit || used > 0,
+															onClick: () => handleDeleteType(pt),
+															title: used > 0 ? `Used by ${used} project(s)` : "Delete type",
+															className: "inline-flex items-center rounded-md border border-slate-200 bg-white p-1.5 text-slate-500 hover:border-red-200 hover:bg-red-50 hover:text-red-600 disabled:opacity-35",
+															children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Trash2, { className: "h-3.5 w-3.5" })
+														})]
+													})
+												})
+											]
+										}, pt.typeCode);
+									})
+								})]
+							})
+						})]
+					})
+				]
 			}),
 			activeSubSection === "hosting_packages" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(HostingPackagesPanel, {
 				spreadsheetId,
@@ -29386,6 +31613,234 @@ var MaintenanceTabView = ({ projectTypes, projects, sites, subProjects, contract
 		]
 	});
 };
+// src/components/AboutTabView.tsx
+var AboutTabView = ({ connectionMode, spreadsheetId, apiVersion, activeUser, counts }) => {
+	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+		className: "max-w-4xl mx-auto space-y-5",
+		children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "st-panel rounded-xl border border-slate-300 bg-white p-6 space-y-5",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 pb-5",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex items-center gap-3.5",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", {
+						src: "./logo.svg",
+						alt: "SiteTrack Pro",
+						width: 44,
+						height: 44,
+						className: "h-11 w-11 rounded-lg border border-slate-200 shrink-0"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex flex-wrap items-center gap-2",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h1", {
+							className: "text-lg font-bold tracking-tight text-slate-900",
+							children: "SiteTrack Pro"
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
+							className: "rounded border border-slate-300 bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700",
+							children: "v3.1.0"
+						})]
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+						className: "mt-0.5 text-xs text-slate-600",
+						children: "Project, Contract & Payment History Tracking System"
+					})] })]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "rounded-lg border border-slate-200 bg-slate-50 px-4 py-2.5 text-right space-y-0.5",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "text-xs font-bold text-slate-900",
+						children: "Created by Engr Louie Sarmiento 2026"
+					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "inline-flex items-center justify-end gap-1.5 text-[11px] font-medium text-slate-600",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Sparkles, { className: "h-3.5 w-3.5 text-blue-600 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Disclosure: Created using AI" })]
+					})]
+				})]
+			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "grid grid-cols-1 md:grid-cols-2 gap-3.5 text-xs",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-1.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2 font-bold text-slate-900",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FolderKanban, { className: "h-4 w-4 text-slate-700 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Projects & Sub-Projects" })]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-slate-600 leading-relaxed",
+							children: "Tracks main projects, scopes, progress percentages, target dates, and developer/site assignments using unique ID references."
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-1.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2 font-bold text-slate-900",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FileSpreadsheet, { className: "h-4 w-4 text-slate-700 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Contracts, TCPs & Payment History" })]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-slate-600 leading-relaxed",
+							children: "Manages awarded contracts, modifications, BIR Form 2307 tax breakdowns, retention holdbacks, RFPs, cheque vouchers, and contractor receipts."
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-1.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2 font-bold text-slate-900",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(BookOpen, { className: "h-4 w-4 text-slate-700 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Printable Accounting Ledgers" })]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-slate-600 leading-relaxed",
+							children: "Generates audit-ready project ledgers and subsidiary running-balance statements with margin-safe white-paper printing and PDF output."
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-1.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2 font-bold text-slate-900",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Database, { className: "h-4 w-4 text-slate-700 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Google Sheets V3.1 Backend" })]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
+							className: "text-slate-600 leading-relaxed",
+							children: "Persists live operational records directly in an 8-worksheet Google Spreadsheet via Apps Script with LockService concurrency safety and portable offline-bundled deployment ZIPs."
+						})]
+					})
+				]
+			})]
+		}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			className: "grid grid-cols-1 md:grid-cols-2 gap-4",
+			children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "st-panel rounded-xl border border-slate-300 bg-white p-5 space-y-3",
+				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+					className: "flex items-center gap-2 border-b border-slate-200 pb-2.5",
+					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Info, { className: "h-4 w-4 text-slate-700" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+						className: "text-sm font-bold text-slate-900",
+						children: "System & Connection Information"
+					})]
+				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dl", {
+					className: "space-y-2 text-xs",
+					children: [
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-between gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
+								className: "text-slate-500",
+								children: "Application Version"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
+								className: "font-mono font-semibold text-slate-900",
+								children: "SiteTrack Pro v3.1.0"
+							})]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-between gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
+								className: "text-slate-500",
+								children: "Schema Architecture"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
+								className: "font-mono font-semibold text-slate-900",
+								children: "V3.1 ID-Referenced (8 Tabs)"
+							})]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-between gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
+								className: "text-slate-500",
+								children: "Active Mode"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
+								className: "font-medium text-slate-900 text-right",
+								children: connectionMode === "apps_script" ? "Google Apps Script Bridge (Read & Write)" : connectionMode === "dev_sandbox" ? "Dev Sandbox (Browser Local)" : "Google Sheets Read-Only CSV Feed"
+							})]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-between gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
+								className: "text-slate-500",
+								children: "Apps Script API"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
+								className: "font-mono font-semibold text-slate-900",
+								children: apiVersion ? `Code.gs v${apiVersion}` : "—"
+							})]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-between gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
+								className: "text-slate-500",
+								children: "Linked Sheet ID"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("dd", {
+								className: "font-mono text-[11px] text-slate-700 truncate max-w-[210px]",
+								title: spreadsheetId,
+								children: spreadsheetId || "Not configured"
+							})]
+						}),
+						/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center justify-between gap-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("dt", {
+								className: "text-slate-500",
+								children: "Active Profile"
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("dd", {
+								className: "font-medium text-slate-900",
+								children: [
+									activeUser.fullName,
+									" (",
+									activeUser.roleTitle,
+									")"
+								]
+							})]
+						})
+					]
+				})]
+			}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+				className: "st-panel rounded-xl border border-slate-300 bg-white p-5 space-y-3",
+				children: [
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "flex items-center gap-2 border-b border-slate-200 pb-2.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(ShieldCheck, { className: "h-4 w-4 text-slate-700" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("h2", {
+							className: "text-sm font-bold text-slate-900",
+							children: "Loaded Records & Credits"
+						})]
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+						className: "grid grid-cols-3 gap-2 text-center",
+						children: [
+							{
+								label: "Projects",
+								val: counts.projects
+							},
+							{
+								label: "Sub-Projects",
+								val: counts.subProjects
+							},
+							{
+								label: "Contracts",
+								val: counts.contracts
+							},
+							{
+								label: "Payments",
+								val: counts.payments
+							},
+							{
+								label: "Contractors",
+								val: counts.contractors
+							},
+							{
+								label: "Sites",
+								val: counts.sites
+							}
+						].map((item) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "rounded-lg border border-slate-200 bg-slate-50 px-2 py-2",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "font-mono text-sm font-bold text-slate-900 tabular-nums",
+								children: item.val
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
+								className: "text-[11px] text-slate-500",
+								children: item.label
+							})]
+						}, item.label))
+					}),
+					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+						className: "rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs space-y-1.5",
+						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "flex items-center gap-2 font-bold text-slate-900",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(UserCheck, { className: "h-3.5 w-3.5 text-slate-700 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Created by Engr Louie Sarmiento 2026" })]
+						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("p", {
+							className: "text-[11px] text-slate-600 leading-relaxed",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", { children: "Disclosure: Created using AI." }), " Designed for engineering project controls, contract valuation, and payment traceability."]
+						})]
+					})
+				]
+			})]
+		})]
+	});
+};
 // src/App.tsx
 /**
 * @license
@@ -29393,7 +31848,6 @@ var MaintenanceTabView = ({ projectTypes, projects, sites, subProjects, contract
 */
 var SANDBOX_STORAGE_KEY = "sitetrack_dev_sandbox_data_v2";
 var LAST_SYNCED_SHEET_CACHE_KEY = "sitetrack_last_synced_sheet_cache_v2";
-var SIDEBAR_COLLAPSED_KEY = "sitetrack_sidebar_collapsed_v1";
 function loadCachedSheetState(config) {
 	if (config.preferredMode === "dev_sandbox") return {
 		data: loadSavedSandboxDataset(),
@@ -29450,46 +31904,14 @@ function loadSavedSandboxDataset() {
 	} catch {}
 	return DEFAULT_PORTABLE_DATASET;
 }
-var SECTION_META = {
-	dashboard: {
-		title: "Dashboard & Printable Ledger",
-		subtitle: "Operational project KPIs, payment activity, and formal printable reports"
-	},
-	projects: {
-		title: "Projects",
-		subtitle: "Manage main projects, sub-project progress, and related contracts & payments"
-	},
-	contracts: {
-		title: "Contracts & Payments",
-		subtitle: "Award TCPs, track BIR taxes, and manage chronological payment history"
-	},
-	contractors: {
-		title: "Contractors Registry",
-		subtitle: "Accredited contractors, specialties, active contracts, and summary attachments"
-	},
-	sites: {
-		title: "Sites Directory",
-		subtitle: "Project locations, site codes, and developers"
-	},
-	admin: {
-		title: "Administration",
-		subtitle: "User access matrix, Google Sheet schema, and portable hosting packages"
-	}
-};
 function App() {
 	const [connectionConfig, setConnectionConfig] = (0, import_react.useState)(() => loadSheetConnectionConfig());
 	const [activeMode, setActiveMode] = (0, import_react.useState)(() => connectionConfig.preferredMode);
-	const [activeTab, setActiveTab] = (0, import_react.useState)("dashboard");
+	const [activeTab, setActiveTab] = (0, import_react.useState)("projects");
 	const [adminInitialSection, setAdminInitialSection] = (0, import_react.useState)("accounts_dashboard");
 	const [preselectedSubProjectId, setPreselectedSubProjectId] = (0, import_react.useState)(null);
-	const [isMobileSidebarOpen, setIsMobileSidebarOpen] = (0, import_react.useState)(false);
-	const [isSidebarCollapsed, setIsSidebarCollapsed] = (0, import_react.useState)(() => {
-		try {
-			return window.localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "true";
-		} catch {
-			return false;
-		}
-	});
+	const [ledgerProjectId, setLedgerProjectId] = (0, import_react.useState)(null);
+	const [isMigratingSchema, setIsMigratingSchema] = (0, import_react.useState)(false);
 	const [activeUserId, setActiveUserId] = (0, import_react.useState)("USR-0001");
 	const [isProfileModalOpen, setIsProfileModalOpen] = (0, import_react.useState)(false);
 	const [themeMode, setThemeMode] = (0, import_react.useState)(() => {
@@ -29507,15 +31929,6 @@ function App() {
 			window.localStorage.setItem("sitetrack_theme_mode", themeMode);
 		} catch {}
 	}, [themeMode]);
-	const toggleSidebarCollapse = () => {
-		setIsSidebarCollapsed((prev) => {
-			const next = !prev;
-			try {
-				window.localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(next));
-			} catch {}
-			return next;
-		});
-	};
 	const initialCache = (0, import_react.useMemo)(() => loadCachedSheetState(connectionConfig), []);
 	const [sheetData, setSheetData] = (0, import_react.useState)(initialCache.data);
 	const [hasCachedData, setHasCachedData] = (0, import_react.useState)(initialCache.hasCachedRecords);
@@ -29829,386 +32242,73 @@ function App() {
 			}
 		});
 	};
+	const handleMigrateSchema = async () => {
+		const target = getAppsScriptTargetOrThrow();
+		if (!target) throw new Error("Schema migration applies to a live Google Sheet connected via Apps Script (Code.gs v3.1.0).");
+		setIsMigratingSchema(true);
+		try {
+			const { inspection, migrationSummary } = await migrateSchemaViaAppsScript(target.appsScriptUrl, target.spreadsheetId);
+			setSheetData(inspection);
+			saveSyncedSheetCache(inspection);
+			const migratedCount = migrationSummary.filter((m) => m.status === "MIGRATED").length;
+			const deletedBlankCols = migrationSummary.reduce((sum, m) => sum + (m.deletedBlankColumns || 0), 0);
+			showToast(migratedCount > 0 || deletedBlankCols > 0 ? `Safely migrated ${migratedCount} worksheet(s) and deleted ${deletedBlankCols} blank column(s) with 100% data preserved.` : "All worksheets are already on the Clean V3.1 ID-referenced schema with zero blank columns.");
+			return migrationSummary;
+		} finally {
+			setIsMigratingSchema(false);
+		}
+	};
 	const handleOpenAwardTCPForSubProject = (subProjectId) => {
 		setPreselectedSubProjectId(subProjectId);
 		setActiveTab("contracts");
 	};
+	const handleOpenProjectLedger = (projectId) => {
+		setLedgerProjectId(projectId);
+		setActiveTab("ledger");
+	};
 	const navigateTo = (tab, adminSub) => {
 		if (adminSub) setAdminInitialSection(adminSub);
 		setActiveTab(tab);
-		setIsMobileSidebarOpen(false);
 	};
 	const isGoogleSitesEmbedMode = typeof document !== "undefined" && document.documentElement.getAttribute("data-embed-mode") === "google-sites";
-	const healthBadge = (0, import_react.useMemo)(() => {
-		switch (healthState) {
-			case "CONNECTING": return {
-				label: "Connecting…",
-				dotClass: "bg-amber-500 animate-pulse",
-				icon: LoaderCircle,
-				spin: true,
-				className: "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
-			};
-			case "SYNCING": return {
-				label: "Syncing…",
-				dotClass: "bg-blue-500 animate-pulse",
-				icon: RefreshCw,
-				spin: true,
-				className: "border-blue-300 bg-blue-50 text-blue-900 hover:bg-blue-100"
-			};
-			case "OFFLINE": return {
-				label: "Offline",
-				dotClass: "bg-slate-500",
-				icon: WifiOff,
-				spin: false,
-				className: "border-slate-300 bg-slate-100 text-slate-800 hover:bg-slate-200"
-			};
-			case "CONNECTION_ERROR": return {
-				label: "Connection Error",
-				dotClass: "bg-red-600",
-				icon: CircleAlert,
-				spin: false,
-				className: "border-red-300 bg-red-50 text-red-900 hover:bg-red-100"
-			};
-			case "CONFIGURATION_REQUIRED": return {
-				label: "Config Required",
-				dotClass: "bg-amber-600",
-				icon: Settings2,
-				spin: false,
-				className: "border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100"
-			};
-			default:
-				if (activeMode === "dev_sandbox") return {
-					label: "Dev Sandbox",
-					dotClass: "bg-amber-500",
-					icon: FlaskConical,
-					spin: false,
-					className: "border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100"
-				};
-				if (activeMode === "public_gviz") return {
-					label: "Connected (Read-Only)",
-					dotClass: "bg-blue-600",
-					icon: Database,
-					spin: false,
-					className: "border-blue-300 bg-blue-50 text-blue-900 hover:bg-blue-100"
-				};
-				return {
-					label: "Connected (R/W)",
-					dotClass: "bg-emerald-600",
-					icon: Cloud,
-					spin: false,
-					className: "border-emerald-300 bg-emerald-50 text-emerald-900 hover:bg-emerald-100"
-				};
-		}
-	}, [healthState, activeMode]);
-	const BadgeIcon = healthBadge.icon;
-	const activeSectionMeta = SECTION_META[activeTab];
-	const displaySpreadsheetTitle = sheetData.title && !sheetData.title.includes("Awaiting") ? sheetData.title : connectionConfig.lastConnectedMeta?.spreadsheetTitle || "Google Sheet";
 	const lastVerifiedSyncDisplay = sheetData.lastSyncedAt || connectionConfig.lastConnectedMeta?.lastSyncedAt || "";
 	const isShowingStaleCache = hasCachedData && activeMode !== "dev_sandbox" && (healthState === "CONNECTION_ERROR" || healthState === "OFFLINE" || healthState === "CONFIGURATION_REQUIRED");
-	const activeUsersList = (0, import_react.useMemo)(() => effectiveUserAccounts.filter((u) => u.status === "ACTIVE" || u.userId === activeUser.userId), [effectiveUserAccounts, activeUser.userId]);
-	const renderSidebar = (collapsed) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-		className: "flex h-full flex-col bg-white border-r border-slate-200 select-none",
-		children: [
-			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: `flex h-14 items-center border-b border-slate-200 shrink-0 ${collapsed ? "justify-center px-2" : "justify-between px-4"}`,
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-					type: "button",
-					onClick: () => navigateTo("dashboard"),
-					className: "inline-flex items-center gap-2.5 text-base font-bold tracking-tight text-slate-900 min-w-0",
-					title: "SiteTrack Pro",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("img", {
-						src: "./logo.svg",
-						alt: "SiteTrack Pro",
-						width: 24,
-						height: 24,
-						className: "h-6 w-6 rounded shrink-0"
-					}), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-						className: "truncate",
-						children: "SiteTrack Pro"
-					})]
-				}), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: "flex items-center gap-1",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-						type: "button",
-						onClick: toggleSidebarCollapse,
-						className: "hidden lg:inline-flex rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800",
-						title: "Collapse sidebar",
-						"aria-label": "Collapse sidebar",
-						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PanelLeftClose, { className: "h-4 w-4" })
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-						type: "button",
-						onClick: () => setIsMobileSidebarOpen(false),
-						className: "lg:hidden rounded-md p-1 text-slate-500 hover:bg-slate-100",
-						"aria-label": "Close navigation",
-						children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(X, { className: "h-4 w-4" })
-					})]
-				})]
-			}),
-			collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-				className: "flex justify-center border-b border-slate-100 py-2",
-				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-					type: "button",
-					onClick: toggleSidebarCollapse,
-					className: "rounded-md p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800",
-					title: "Expand sidebar",
-					"aria-label": "Expand sidebar",
-					children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PanelLeftOpen, { className: "h-4 w-4" })
-				})
-			}),
-			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("nav", {
-				className: `flex-1 overflow-y-auto py-4 space-y-5 ${collapsed ? "px-2" : "px-3"}`,
-				children: [
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [!collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "px-2.5 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400",
-						children: "Overview"
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-						type: "button",
-						onClick: () => navigateTo("dashboard"),
-						title: "Dashboard & Printable Ledger",
-						className: `w-full flex items-center rounded-lg py-2 text-sm font-medium transition-colors ${collapsed ? "justify-center px-2" : "gap-2.5 px-2.5"} ${activeTab === "dashboard" ? "bg-slate-900 text-white" : "text-slate-700 hover:bg-slate-100"}`,
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(LayoutDashboard, { className: "h-4 w-4 shrink-0" }), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Dashboard" })]
-					})] }),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [!collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "px-2.5 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400",
-						children: "Operations"
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "space-y-1",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-							type: "button",
-							onClick: () => navigateTo("projects"),
-							title: `Projects (${sheetData.projects.length})`,
-							className: `w-full flex items-center rounded-lg py-2 text-sm font-medium transition-colors ${collapsed ? "justify-center px-2" : "justify-between gap-2 px-2.5"} ${activeTab === "projects" ? "bg-slate-900 text-white" : "text-slate-700 hover:bg-slate-100"}`,
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-								className: "flex items-center gap-2.5 min-w-0",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FolderKanban, { className: "h-4 w-4 shrink-0" }), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "truncate",
-									children: "Projects"
-								})]
-							}), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-								className: "font-mono text-xs opacity-70 tabular-nums",
-								children: sheetData.projects.length
-							})]
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-							type: "button",
-							onClick: () => navigateTo("contracts"),
-							title: `Contracts & Payments (${sheetData.contractsTCP.length})`,
-							className: `w-full flex items-center rounded-lg py-2 text-sm font-medium transition-colors ${collapsed ? "justify-center px-2" : "justify-between gap-2 px-2.5"} ${activeTab === "contracts" ? "bg-slate-900 text-white" : "text-slate-700 hover:bg-slate-100"}`,
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-								className: "flex items-center gap-2.5 min-w-0",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(FileSpreadsheet, { className: "h-4 w-4 shrink-0" }), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "truncate",
-									children: "Contracts & Payments"
-								})]
-							}), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-								className: "font-mono text-xs opacity-70 tabular-nums",
-								children: sheetData.contractsTCP.length
-							})]
-						})]
-					})] }),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [!collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "px-2.5 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400",
-						children: "Directories"
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "space-y-1",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-							type: "button",
-							onClick: () => navigateTo("contractors"),
-							title: `Contractors (${sheetData.contractors.length})`,
-							className: `w-full flex items-center rounded-lg py-2 text-sm font-medium transition-colors ${collapsed ? "justify-center px-2" : "justify-between gap-2 px-2.5"} ${activeTab === "contractors" ? "bg-slate-900 text-white" : "text-slate-700 hover:bg-slate-100"}`,
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-								className: "flex items-center gap-2.5 min-w-0",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(HardHat, { className: "h-4 w-4 shrink-0" }), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "truncate",
-									children: "Contractors"
-								})]
-							}), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-								className: "font-mono text-xs opacity-70 tabular-nums",
-								children: sheetData.contractors.length
-							})]
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-							type: "button",
-							onClick: () => navigateTo("sites"),
-							title: `Sites (${sheetData.sites.length})`,
-							className: `w-full flex items-center rounded-lg py-2 text-sm font-medium transition-colors ${collapsed ? "justify-center px-2" : "justify-between gap-2 px-2.5"} ${activeTab === "sites" ? "bg-slate-900 text-white" : "text-slate-700 hover:bg-slate-100"}`,
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
-								className: "flex items-center gap-2.5 min-w-0",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Building2, { className: "h-4 w-4 shrink-0" }), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "truncate",
-									children: "Sites"
-								})]
-							}), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-								className: "font-mono text-xs opacity-70 tabular-nums",
-								children: sheetData.sites.length
-							})]
-						})]
-					})] }),
-					/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [!collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-						className: "px-2.5 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400",
-						children: "Administration"
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "space-y-1",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								onClick: () => navigateTo("admin", "accounts_dashboard"),
-								title: "Users & Access",
-								className: `w-full flex items-center rounded-lg py-2 text-sm font-medium transition-colors ${collapsed ? "justify-center px-2" : "gap-2.5 px-2.5"} ${activeTab === "admin" && adminInitialSection === "accounts_dashboard" ? "bg-slate-900 text-white" : "text-slate-700 hover:bg-slate-100"}`,
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Shield, { className: "h-4 w-4 shrink-0" }), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "truncate",
-									children: "Users & Access"
-								})]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								onClick: () => navigateTo("admin", "backend_and_maintenance"),
-								title: "Sheet & Schema",
-								className: `w-full flex items-center rounded-lg py-2 text-sm font-medium transition-colors ${collapsed ? "justify-center px-2" : "gap-2.5 px-2.5"} ${activeTab === "admin" && adminInitialSection === "backend_and_maintenance" ? "bg-slate-900 text-white" : "text-slate-700 hover:bg-slate-100"}`,
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(SlidersVertical, { className: "h-4 w-4 shrink-0" }), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "truncate",
-									children: "Sheet & Schema"
-								})]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								onClick: () => navigateTo("admin", "hosting_packages"),
-								title: "Export Packages",
-								className: `w-full flex items-center rounded-lg py-2 text-sm font-medium transition-colors ${collapsed ? "justify-center px-2" : "gap-2.5 px-2.5"} ${activeTab === "admin" && adminInitialSection === "hosting_packages" ? "bg-slate-900 text-white" : "text-slate-700 hover:bg-slate-100"}`,
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Download, { className: "h-4 w-4 shrink-0" }), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "truncate",
-									children: "Export Packages"
-								})]
-							})
-						]
-					})] })
-				]
-			}),
-			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-				className: `border-t border-slate-200 shrink-0 bg-slate-50/70 ${collapsed ? "p-2 space-y-2" : "p-3 space-y-2.5"}`,
-				children: [!collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("label", {
-					htmlFor: "sidebar-user-select",
-					className: "block text-[11px] font-medium text-slate-500 mb-1",
-					children: "Active Profile"
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("select", {
-					id: "sidebar-user-select",
-					value: activeUser.userId,
-					onChange: (e) => {
-						const uid = e.target.value;
-						setActiveUserId(uid);
-						const selected = effectiveUserAccounts.find((u) => u.userId === uid);
-						if (selected) showToast(`Switched active profile to ${selected.fullName} (${selected.roleTitle}).`);
-					},
-					className: "w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs font-medium text-slate-900 focus:border-slate-900 focus:outline-none",
-					children: activeUsersList.map((u) => /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("option", {
-						value: u.userId,
-						children: [
-							u.fullName,
-							" (",
-							u.roleTitle,
-							")"
-						]
-					}, u.userId))
-				})] }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-					className: collapsed ? "flex flex-col gap-1.5" : "grid grid-cols-2 gap-1.5",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-						type: "button",
-						onClick: () => setIsProfileModalOpen(true),
-						title: `Profile: ${activeUser.fullName}`,
-						className: "inline-flex items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(UserCog, { className: "h-3.5 w-3.5 shrink-0" }), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Profile" })]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-						type: "button",
-						onClick: () => setThemeMode((prev) => prev === "dark-grey" ? "light" : "dark-grey"),
-						className: "inline-flex items-center justify-center gap-1.5 rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100",
-						title: "Toggle Light / Dark theme",
-						children: themeMode === "dark-grey" ? /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Sun, { className: "h-3.5 w-3.5 text-amber-500 shrink-0" }), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Light" })] }) : /* @__PURE__ */ (0, import_jsx_runtime.jsxs)(import_jsx_runtime.Fragment, { children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Moon, { className: "h-3.5 w-3.5 text-slate-600 shrink-0" }), !collapsed && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: "Dark" })] })
-					})]
-				})]
-			})
-		]
-	});
 	return /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-		className: "min-h-screen flex bg-[#F6F8FA] text-slate-900",
+		className: "st-app-canvas min-h-screen flex flex-col text-slate-900",
 		children: [
-			!isGoogleSitesEmbedMode && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("aside", {
-				className: `no-print hidden lg:block shrink-0 sticky top-0 h-screen transition-[width] duration-200 ${isSidebarCollapsed ? "w-16" : "w-60"}`,
-				children: renderSidebar(isSidebarCollapsed)
-			}),
-			isMobileSidebarOpen && /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-				className: "no-print fixed inset-0 z-40 flex bg-slate-950/50 lg:hidden",
-				onClick: (e) => {
-					if (e.target === e.currentTarget) setIsMobileSidebarOpen(false);
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(OfficeRibbon, {
+				activeTab,
+				adminSubSection: adminInitialSection,
+				onNavigate: navigateTo,
+				counts: {
+					projects: sheetData.projects.length,
+					contracts: sheetData.contractsTCP.length,
+					contractors: sheetData.contractors.length,
+					sites: sheetData.sites.length
 				},
-				children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
-					className: "w-64 max-w-[85vw] h-full",
-					children: renderSidebar(false)
-				})
+				healthState,
+				activeMode,
+				spreadsheetId,
+				lastSyncedAt: lastVerifiedSyncDisplay,
+				isLoadingSheet,
+				missingSheetsCount: sheetData.missingSheets.length,
+				needsSchemaMigration: Boolean(activeMode === "apps_script" && sheetData.schemaMigration?.needsMigration),
+				onForceSync: () => void syncFromConnection(connectionConfig, {
+					silent: false,
+					notifySuccess: true,
+					force: true
+				}),
+				onOpenConnectionModal: () => setIsConnectionModalOpen(true),
+				activeUser,
+				onOpenProfileModal: () => setIsProfileModalOpen(true),
+				themeMode,
+				onToggleTheme: () => setThemeMode((prev) => prev === "dark-grey" ? "light" : "dark-grey"),
+				isGoogleSitesEmbedMode
 			}),
-			/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+			/* @__PURE__ */ (0, import_jsx_runtime.jsx)("div", {
 				className: "flex-1 min-w-0 flex flex-col",
-				children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("header", {
-					className: "no-print sticky top-0 z-30 min-h-14 border-b border-slate-200 bg-white px-4 sm:px-6 py-2 flex items-center justify-between gap-3",
-					children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center gap-3 min-w-0",
-						children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
-							type: "button",
-							onClick: () => setIsMobileSidebarOpen(true),
-							className: `${isGoogleSitesEmbedMode ? "inline-flex" : "inline-flex lg:hidden"} items-center justify-center rounded-md border border-slate-200 p-1.5 text-slate-700 hover:bg-slate-100`,
-							"aria-label": "Open menu",
-							children: /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Menu, { className: "h-4 w-4" })
-						}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-							className: "min-w-0",
-							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("h1", {
-								className: "text-sm sm:text-base font-bold text-slate-900 truncate",
-								children: activeSectionMeta.title
-							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("p", {
-								className: "hidden md:block text-[11px] text-slate-500 truncate",
-								children: activeSectionMeta.subtitle
-							})]
-						})]
-					}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-						className: "flex items-center gap-2 shrink-0",
-						children: [
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
-								className: "hidden xl:flex flex-col items-end text-right mr-1 max-w-[230px]",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "text-[11px] font-semibold text-slate-800 truncate w-full",
-									title: `${displaySpreadsheetTitle} (${spreadsheetId})`,
-									children: displaySpreadsheetTitle
-								}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-									className: "text-[10px] font-mono text-slate-500",
-									children: lastVerifiedSyncDisplay ? `Synced ${formatSyncTimestamp(lastVerifiedSyncDisplay)}` : "Not yet synced"
-								})]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								onClick: () => setIsConnectionModalOpen(true),
-								className: `inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${healthBadge.className}`,
-								title: `Connection Status: ${healthBadge.label} · Sheet: ${displaySpreadsheetTitle} (${spreadsheetId})`,
-								children: [
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { className: `h-2 w-2 rounded-full shrink-0 ${healthBadge.dotClass}` }),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)(BadgeIcon, { className: `h-3.5 w-3.5 shrink-0 ${healthBadge.spin ? "animate-spin" : ""}` }),
-									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", {
-										className: "hidden sm:inline",
-										children: healthBadge.label
-									})
-								]
-							}),
-							/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("button", {
-								type: "button",
-								onClick: () => void syncFromConnection(connectionConfig, {
-									silent: false,
-									notifySuccess: true,
-									force: true
-								}),
-								disabled: isLoadingSheet || healthState === "CONNECTING",
-								className: "inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-50 transition-colors whitespace-nowrap",
-								title: lastVerifiedSyncDisplay ? `Last verified sync: ${formatSyncTimestamp(lastVerifiedSyncDisplay)}` : "Sync with Google Sheets",
-								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(RefreshCw, { className: `h-3.5 w-3.5 ${isLoadingSheet || healthState === "SYNCING" ? "animate-spin" : ""}` }), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("span", { children: healthState === "CONNECTION_ERROR" || healthState === "OFFLINE" ? "Retry" : isLoadingSheet ? "Syncing..." : "Sync Now" })]
-							})
-						]
-					})]
-				}), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("main", {
-					className: `flex-1 w-full mx-auto max-w-[1440px] ${isGoogleSitesEmbedMode ? "p-3 sm:p-4" : "p-4 sm:p-6"} space-y-4`,
+				children: /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("main", {
+					className: `flex-1 w-full mx-auto max-w-[1440px] ${isGoogleSitesEmbedMode ? "p-3 sm:p-4" : "px-4 sm:px-6 py-4 sm:py-5"} space-y-4`,
 					children: [
 						toastMessage && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
 							className: "no-print flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs text-emerald-900",
@@ -30327,7 +32427,38 @@ function App() {
 								children: "Provision Missing Tabs"
 							})]
 						}),
-						activeTab === "dashboard" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(PrintableDashboardView, {
+						activeMode === "apps_script" && healthState === "CONNECTED" && sheetData.schemaMigration?.needsMigration && activeTab !== "admin" && /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("div", {
+							className: "no-print flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200 bg-blue-50/90 px-4 py-2.5 text-xs text-blue-950",
+							children: [/* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", {
+								className: "flex items-center gap-2",
+								children: [/* @__PURE__ */ (0, import_jsx_runtime.jsx)(Wrench, { className: "h-3.5 w-3.5 text-blue-700 shrink-0" }), /* @__PURE__ */ (0, import_jsx_runtime.jsxs)("span", { children: [
+									"Legacy sheet columns detected on",
+									" ",
+									/* @__PURE__ */ (0, import_jsx_runtime.jsx)("strong", {
+										className: "font-mono",
+										children: sheetData.schemaMigration.legacySheets.map((s) => s.sheetName).join(", ")
+									}),
+									". Existing data stays readable now — upgrade safely to the Clean V3 ID-referenced schema anytime."
+								] })]
+							}), /* @__PURE__ */ (0, import_jsx_runtime.jsx)("button", {
+								type: "button",
+								onClick: () => navigateTo("admin", "backend_and_maintenance"),
+								className: "rounded-md bg-slate-900 px-3 py-1 text-xs font-semibold text-white hover:bg-slate-800 whitespace-nowrap",
+								children: "Open Sheet & Schema"
+							})]
+						}),
+						activeTab === "ledger" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(LedgerReportView, {
+							projects: sheetData.projects,
+							subProjects: sheetData.subProjects,
+							contractsTCP: sheetData.contractsTCP,
+							contractPayments: sheetData.contractPayments,
+							contractors: sheetData.contractors,
+							activeUser,
+							initialProjectId: ledgerProjectId,
+							onProjectChange: (pid) => setLedgerProjectId(pid || null),
+							onNavigateToProjects: () => navigateTo("projects")
+						}),
+						activeTab === "ledger2" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(Ledger2ReportView, {
 							projects: sheetData.projects,
 							subProjects: sheetData.subProjects,
 							contractsTCP: sheetData.contractsTCP,
@@ -30336,7 +32467,8 @@ function App() {
 							sites: sheetData.sites,
 							projectTypes: sheetData.projectTypes,
 							activeUser,
-							onNavigateTab: (tab) => navigateTo(tab)
+							initialProjectId: ledgerProjectId,
+							onProjectChange: (pid) => setLedgerProjectId(pid || null)
 						}),
 						activeTab === "projects" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ProjectCreationAndList, {
 							sites: sheetData.sites,
@@ -30355,8 +32487,7 @@ function App() {
 								const target = getAppsScriptTargetOrThrow();
 								const fullSubs = subs.map((s) => ({
 									...s,
-									projectId: mainProj.projectId,
-									mainProjectCode: mainProj.mainProjectCode
+									projectId: mainProj.projectId
 								}));
 								if (target) await appendProjectWithSubProjects(target, mainProj, fullSubs);
 								else {
@@ -30469,10 +32600,12 @@ function App() {
 								}));
 							},
 							onNavigateTab: (tab) => navigateTo(tab),
+							onOpenProjectLedger: handleOpenProjectLedger,
 							onOpenAwardTCPForSubProject: handleOpenAwardTCPForSubProject,
 							requestConfirmation
 						}),
 						activeTab === "contracts" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(ContractsTCPView, {
+							projects: sheetData.projects,
 							subProjects: sheetData.subProjects,
 							contractors: sheetData.contractors,
 							contractsTCP: sheetData.contractsTCP,
@@ -30694,7 +32827,6 @@ function App() {
 							initialSubSection: adminInitialSection,
 							spreadsheetId,
 							sheetData,
-							spreadsheetTitle: sheetData.title,
 							spreadsheetUrl: sheetData.spreadsheetUrl,
 							existingSheets: sheetData.existingSheets,
 							missingSheets: sheetData.missingSheets,
@@ -30710,6 +32842,18 @@ function App() {
 							},
 							onOpenConnectionModal: () => setIsConnectionModalOpen(true),
 							onInitializeSchema: handlePromptSchemaSetup,
+							onMigrateSchema: handleMigrateSchema,
+							isMigratingSchema,
+							onRunReadWriteDiagnostic: async (includeWriteTest) => {
+								const target = getAppsScriptTargetOrThrow();
+								if (!target) throw new Error("Switch to Apps Script Bridge (Read & Write) mode in Sheet Connection to run live Google Sheets diagnostics.");
+								const result = await runSheetReadWriteDiagnostic(target, includeWriteTest);
+								await syncFromConnection(connectionConfig, {
+									silent: true,
+									notifySuccess: false
+								});
+								return result;
+							},
 							onAddProjectType: async (pt) => {
 								const target = getAppsScriptTargetOrThrow();
 								if (target) await appendProjectTypeRow(target, pt);
@@ -30812,9 +32956,23 @@ function App() {
 							},
 							onOpenProfileModal: () => setIsProfileModalOpen(true),
 							requestConfirmation
+						}),
+						activeTab === "about" && /* @__PURE__ */ (0, import_jsx_runtime.jsx)(AboutTabView, {
+							connectionMode: activeMode,
+							spreadsheetId,
+							apiVersion: sheetData.apiVersion || connectionConfig.lastConnectedMeta?.apiVersion,
+							activeUser,
+							counts: {
+								projects: sheetData.projects.length,
+								subProjects: sheetData.subProjects.length,
+								contracts: sheetData.contractsTCP.length,
+								payments: sheetData.contractPayments.length,
+								contractors: sheetData.contractors.length,
+								sites: sheetData.sites.length
+							}
 						})
 					]
-				})]
+				})
 			}),
 			/* @__PURE__ */ (0, import_jsx_runtime.jsx)(UserProfileModal, {
 				isOpen: isProfileModalOpen,
