@@ -42,15 +42,15 @@ git remote add origin https://github.com/<your-username>/<your-repo>.git
 git push -u origin main
 ```
 
-## Connecting Your Live Google Sheet (Google Apps Script Primary Bridge — v2.1.0)
+## Connecting Your Live Google Sheet (Google Apps Script Primary Bridge — v3.1.0)
 
 SiteTrack Pro preserves your existing 8-worksheet Google Sheet schema (`Sites`, `ProjectTypes`, `Projects`, `SubProjects`, `Contractors`, `ContractsTCP`, `ContractPayments`, `UserAccounts`) and default Spreadsheet ID `1HNmAdZe7POIzIm9mCUPxQJL7p9BoBZEO1hXq6PZNs5M`.
 
-### Mode 1 (Primary & Required for Normal Operation): Full Read & Write via Google Apps Script (`google-apps-script/Code.gs` v2.1.0)
+### Mode 1 (Primary & Required for Normal Operation): Full Read & Write via Google Apps Script (`google-apps-script/Code.gs` v3.1.0)
 1. Open your Google Sheet: `https://docs.google.com/spreadsheets/d/1HNmAdZe7POIzIm9mCUPxQJL7p9BoBZEO1hXq6PZNs5M/edit`
 2. Click **Extensions → Apps Script**.
 3. Replace all code in `Code.gs` with the complete contents of **`google-apps-script/Code.gs`** (also available via one-click Copy inside the app's **Google Sheet Connection** modal).
-   - **v2.1.0 Reliability Enhancements**: Adds strict Spreadsheet ID verification (`healthCheck` / `ping`), post-timeout commit verification (`verifyRecord`), and `SpreadsheetApp.flush()` inside `LockService` on every write.
+   - **v3.1.0 Enhancements**: Clean ID-referenced schema (`ProjectID`, `SubProjectID`, `ContractID`, `PaymentID`), safe data-preserving sheet migration, blank column cleanup, strict Spreadsheet ID verification (`healthCheck` / `ping`), post-timeout commit verification (`verifyRecord`), and `SpreadsheetApp.flush()` inside `LockService` on every write.
 4. Click **Save**, then click **Deploy → New deployment** (or **Deploy → Manage deployments → Edit → New version** to keep the same `/exec` URL):
    - **Execute as**: `Me`
    - **Who has access**: `Anyone` (for pre-authentication development testing; restrict with server-side auth in Phase 2).
