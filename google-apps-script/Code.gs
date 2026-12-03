@@ -1,6 +1,6 @@
 /**
  * SiteTrack Pro — Google Apps Script Web App Database Bridge (Code.gs)
- * API Version: 3.1.0 (Clean ID-Referenced Schema + Safe Data-Preserving Migration & Blank Column Cleanup)
+ * API Version: 3.0.0 (Clean ID-Referenced Schema + Safe Data-Preserving Migration)
  *
  * Target Spreadsheet ID (preserved): 1HNmAdZe7POIzIm9mCUPxQJL7p9BoBZEO1hXq6PZNs5M
  *
@@ -15,14 +15,14 @@
  *   8. UserAccounts      (A:K — 11 cols) PK: UserID (Col A)
  *
  * Zero-Data-Loss Guarantees:
- *   - All reads return actual Row 1 headers (bounded strictly by getLastColumn()) so the frontend parses by column name.
+ *   - All reads return actual Row 1 headers so the frontend parses by column name.
  *   - All writes (appendRow, appendRows, updateRow) align incoming records to the
  *     actual live Row 1 headers of each worksheet, preventing column shifts even on
  *     un-migrated populated sheets.
- *   - migrateSchema safely remaps every populated row by header name (ignoring spaces/hyphens),
- *     backfills any missing ProjectID/SubProjectID/ContractID/PaymentID values so zero rows are ever orphaned,
- *     drops retired legacy code columns (MainProjectCode, SubProjectCode), removes empty interior and trailing
- *     blank columns across all 8 sheets, and preserves all kept/renamed and custom data columns intact.
+ *   - migrateSchema safely remaps every populated row by header name (with alias &
+ *     ProjectID backfill support), drops only retired legacy code columns
+ *     (MainProjectCode, SubProjectCode), preserves all kept/renamed columns and any
+ *     custom trailing columns intact, and refreshes headers atomically under LockService.
  *
  * Supported GET actions:
  *   - healthCheck     : Verifies spreadsheet ID, worksheets, server timestamp & API version
@@ -32,7 +32,7 @@
  *
  * Supported POST actions (serialized via LockService + SpreadsheetApp.flush()):
  *   - initializeSchema: Creates missing tabs/headers (optional starter seed for empty lookup tabs)
- *   - migrateSchema   : Safely migrates populated tabs to V3 ID schema, backfills missing IDs, and deletes blank columns
+ *   - migrateSchema   : Safely migrates populated tabs from legacy code columns to V3 ID schema
  *   - appendRow       : Appends a validated row with header-name alignment & duplicate PK blocking
  *   - appendRows      : Atomically pre-validates and appends multiple rows across sheets
  *   - updateRow       : Updates an existing row verified by primary key with header-name alignment
@@ -46,7 +46,7 @@
  *   4. Copy the Web App URL (https://script.google.com/macros/s/.../exec) into SiteTrack Pro.
  */
 
-var API_VERSION = '3.1.0';
+var API_VERSION = '3.0.0';
 var DEFAULT_SPREADSHEET_ID = '1HNmAdZe7POIzIm9mCUPxQJL7p9BoBZEO1hXq6PZNs5M';
 
 var REQUIRED_SHEETS = [
@@ -165,31 +165,35 @@ var RETIRED_COLUMNS_BY_SHEET = {
   ContractPayments: ['mainprojectcode', 'subprojectcode'],
 };
 
-// Header aliases (normalized alphanumeric lowercase -> canonical V3 header name) so renamed columns keep data
+// Header aliases (normalized lowercase -> canonical V3 header name) so renamed columns keep data
 var HEADER_ALIASES = {
   projectid: 'ProjectID',
+  project_id: 'ProjectID',
   projectname: 'ProjectName',
+  project_name: 'ProjectName',
   subprojectid: 'SubProjectID',
+  sub_project_id: 'SubProjectID',
   subprojectname: 'SubProjectName',
+  sub_project_name: 'SubProjectName',
   contractid: 'ContractID',
+  contract_id: 'ContractID',
   tcpid: 'TCPID',
+  tcp_id: 'TCPID',
   parentcontractid: 'ParentContractID',
+  parent_contract_id: 'ParentContractID',
   paymentid: 'PaymentID',
+  payment_id: 'PaymentID',
   birtaxbreakdownjson: 'BIRTaxBreakdownJSON',
+  bir_tax_breakdown_json: 'BIRTaxBreakdownJSON',
   userid: 'UserID',
-  sitecode: 'SiteCode',
-  sitename: 'SiteName',
-  typecode: 'TypeCode',
-  typename: 'TypeName',
-  contractorcode: 'ContractorCode',
-  contractorname: 'ContractorName',
+  user_id: 'UserID',
 };
 
 function normHeaderKey(raw) {
   return String(raw || '')
     .replace(/^\uFEFF/, '')
-    .toLowerCase()
-    .replace(/[^a-z0-9]/g, '');
+    .trim()
+    .toLowerCase();
 }
 
 function jsonResponse(payload) {
@@ -299,8 +303,8 @@ function inspectSpreadsheetData(ss) {
     }
     existingSheets.push(name);
     var lastRow = sheet.getLastRow();
-    var lastCol = sheet.getLastColumn();
-    if (lastRow === 0 || lastCol === 0) {
+    var lastCol = Math.max(sheet.getLastColumn(), SHEET_HEADERS[name].length);
+    if (lastRow === 0) {
       tables[name] = [];
     } else {
       var rawValues = sheet.getRange(1, 1, lastRow, lastCol).getValues();
@@ -448,28 +452,6 @@ function buildAlignedRowForSheet(sheet, sheetName, recordObj, valuesArr, existin
   };
 }
 
-function ensureSheetColumnCapacity(sheet, requiredCols) {
-  var maxCols = sheet.getMaxColumns();
-  if (maxCols < requiredCols) {
-    sheet.insertColumnsAfter(maxCols, requiredCols - maxCols);
-  }
-}
-
-function trimTrailingBlankColumns(sheet, keepCols) {
-  var safeKeep = Math.max(1, keepCols);
-  var maxCols = sheet.getMaxColumns();
-  if (maxCols <= safeKeep) return 0;
-  try {
-    if (sheet.getFrozenColumns && sheet.getFrozenColumns() > safeKeep) {
-      sheet.setFrozenColumns(0);
-    }
-    sheet.deleteColumns(safeKeep + 1, maxCols - safeKeep);
-    return maxCols - safeKeep;
-  } catch (err) {
-    return 0;
-  }
-}
-
 function findPrimaryKeyColumnIndex(sheet, sheetName) {
   var expectedPk = normHeaderKey(SHEET_HEADERS[sheetName][0]);
   var liveHeaders = getLiveSheetHeaders(sheet, sheetName);
@@ -478,17 +460,6 @@ function findPrimaryKeyColumnIndex(sheet, sheetName) {
     var canonical = HEADER_ALIASES[nk] ? normHeaderKey(HEADER_ALIASES[nk]) : nk;
     if (nk === expectedPk || canonical === expectedPk) {
       return i + 1; // 1-based column index
-    }
-  }
-  // Safe fallback for legacy un-migrated tabs where MainProjectCode / SubProjectCode was Col A
-  if (sheetName === 'Projects') {
-    for (var j = 0; j < liveHeaders.length; j++) {
-      if (normHeaderKey(liveHeaders[j]) === 'mainprojectcode') return j + 1;
-    }
-  }
-  if (sheetName === 'SubProjects') {
-    for (var k = 0; k < liveHeaders.length; k++) {
-      if (normHeaderKey(liveHeaders[k]) === 'subprojectcode') return k + 1;
     }
   }
   return 1;
@@ -526,28 +497,23 @@ function findRowByPrimaryKey(sheet, sheetName, recordId, fallbackRowNumber) {
 
 /**
  * Safely migrates all 8 worksheets to the clean V3 ID-referenced schema while preserving
- * 100% of existing populated row data, backfilling any missing primary/foreign IDs,
- * preserving custom data columns, and deleting all empty interior & trailing blank columns.
+ * 100% of existing populated row data, resolving ProjectID/SubProjectID lineage where needed,
+ * and preserving any custom user-added columns.
  */
 function migrateAllSheetsToV3(ss) {
+  // Pass 1: Build lookup maps across populated sheets before mutating anything
+  // so legacy MainProjectCode/SubProjectCode references can backfill missing IDs cleanly.
   var projectCodeToId = {};
-  var projectNameToId = {};
-  var projectRowIndexToId = {};
   var subProjectCodeToId = {};
-  var subProjectNameToId = {};
   var subProjectIdToProjectId = {};
-  var subProjectRowIndexToId = {};
   var contractIdToProjectId = {};
   var contractIdToSubProjectId = {};
-  var contractRowIndexToId = {};
 
   function readRawSheet(name) {
     var sh = ss.getSheetByName(name);
-    if (!sh || sh.getLastRow() === 0 || sh.getLastColumn() === 0) {
-      return { headers: [], rows: [] };
-    }
+    if (!sh || sh.getLastRow() === 0) return { headers: [], rows: [] };
     var lastRow = sh.getLastRow();
-    var lastCol = sh.getLastColumn();
+    var lastCol = Math.max(sh.getLastColumn(), 1);
     var values = sh.getRange(1, 1, lastRow, lastCol).getValues();
     var headers = values[0].map(function (h) {
       return String(h || '').trim();
@@ -570,75 +536,29 @@ function migrateAllSheetsToV3(ss) {
     return -1;
   }
 
-  function rowHasAnyValue(row) {
-    for (var i = 0; i < row.length; i++) {
-      if (row[i] !== '' && row[i] !== null && row[i] !== undefined) {
-        if (typeof row[i] === 'string' && row[i].trim() === '') continue;
-        return true;
-      }
-    }
-    return false;
-  }
-
-  function extractMaxPrefixNumber(rows, colIdx, prefix) {
-    var maxNum = 0;
-    if (colIdx < 0) return 0;
-    var re = new RegExp('^' + prefix + '-(\\d+)$', 'i');
-    for (var i = 0; i < rows.length; i++) {
-      var m = String(rows[i][colIdx] || '').trim().match(re);
-      if (m) {
-        var n = parseInt(m[1], 10);
-        if (!isNaN(n) && n > maxNum) maxNum = n;
-      }
-    }
-    return maxNum;
-  }
-
-  function formatSeqId(prefix, num) {
-    var s = String(num);
-    while (s.length < 4) s = '0' + s;
-    return prefix + '-' + s;
-  }
-
-  // Pass 1: Build lookup maps across populated sheets & pre-assign IDs for any populated rows missing a PK
+  // Projects lookup
   var rawProjects = readRawSheet('Projects');
   var pIdIdx = findColIdx(rawProjects.headers, ['ProjectID']);
-  var pCodeIdx = findColIdx(rawProjects.headers, ['MainProjectCode', 'ProjectCode']);
-  var pNameIdx = findColIdx(rawProjects.headers, ['ProjectName']);
-  var nextPrjNum = extractMaxPrefixNumber(rawProjects.rows, pIdIdx, 'PRJ') + 1;
-
+  var pCodeIdx = findColIdx(rawProjects.headers, ['MainProjectCode']);
   for (var pi = 0; pi < rawProjects.rows.length; pi++) {
-    if (!rowHasAnyValue(rawProjects.rows[pi])) continue;
     var pid = pIdIdx >= 0 ? String(rawProjects.rows[pi][pIdIdx] || '').trim() : '';
     var pcode = pCodeIdx >= 0 ? String(rawProjects.rows[pi][pCodeIdx] || '').trim().toUpperCase() : '';
-    var pname = pNameIdx >= 0 ? String(rawProjects.rows[pi][pNameIdx] || '').trim().toLowerCase() : '';
-    if (!pid) {
-      pid = formatSeqId('PRJ', nextPrjNum++);
+    if (pid && pcode) {
+      projectCodeToId[pcode] = pid;
     }
-    projectRowIndexToId[pi] = pid;
-    if (pcode) projectCodeToId[pcode] = pid;
-    if (pname && !projectNameToId[pname]) projectNameToId[pname] = pid;
   }
 
+  // SubProjects lookup
   var rawSub = readRawSheet('SubProjects');
   var spIdIdx = findColIdx(rawSub.headers, ['SubProjectID']);
   var spProjIdIdx = findColIdx(rawSub.headers, ['ProjectID']);
-  var spMainCodeIdx = findColIdx(rawSub.headers, ['MainProjectCode', 'ProjectCode']);
+  var spMainCodeIdx = findColIdx(rawSub.headers, ['MainProjectCode']);
   var spCodeIdx = findColIdx(rawSub.headers, ['SubProjectCode']);
-  var spNameIdx = findColIdx(rawSub.headers, ['SubProjectName']);
-  var nextSubNum = extractMaxPrefixNumber(rawSub.rows, spIdIdx, 'SUB') + 1;
-
   for (var si = 0; si < rawSub.rows.length; si++) {
-    if (!rowHasAnyValue(rawSub.rows[si])) continue;
     var spid = spIdIdx >= 0 ? String(rawSub.rows[si][spIdIdx] || '').trim() : '';
     var spPid = spProjIdIdx >= 0 ? String(rawSub.rows[si][spProjIdIdx] || '').trim() : '';
     var spMCode = spMainCodeIdx >= 0 ? String(rawSub.rows[si][spMainCodeIdx] || '').trim().toUpperCase() : '';
     var spCode = spCodeIdx >= 0 ? String(rawSub.rows[si][spCodeIdx] || '').trim().toUpperCase() : '';
-    var spName = spNameIdx >= 0 ? String(rawSub.rows[si][spNameIdx] || '').trim().toLowerCase() : '';
-    if (!spid) {
-      spid = formatSeqId('SUB', nextSubNum++);
-    }
-    subProjectRowIndexToId[si] = spid;
     if (!spPid && spMCode && projectCodeToId[spMCode]) {
       spPid = projectCodeToId[spMCode];
     }
@@ -648,36 +568,21 @@ function migrateAllSheetsToV3(ss) {
     if (spid && spCode) {
       subProjectCodeToId[spCode] = spid;
     }
-    if (spid && spName && !subProjectNameToId[spName]) {
-      subProjectNameToId[spName] = spid;
-    }
   }
 
+  // ContractsTCP lookup
   var rawContracts = readRawSheet('ContractsTCP');
   var cIdIdx = findColIdx(rawContracts.headers, ['ContractID']);
   var cProjIdIdx = findColIdx(rawContracts.headers, ['ProjectID']);
   var cSubIdIdx = findColIdx(rawContracts.headers, ['SubProjectID']);
-  var cMainCodeIdx = findColIdx(rawContracts.headers, ['MainProjectCode', 'ProjectCode']);
+  var cMainCodeIdx = findColIdx(rawContracts.headers, ['MainProjectCode']);
   var cSubCodeIdx = findColIdx(rawContracts.headers, ['SubProjectCode']);
-  var cSubNameIdx = findColIdx(rawContracts.headers, ['SubProjectName']);
-  var nextConNum = extractMaxPrefixNumber(rawContracts.rows, cIdIdx, 'CON') + 1;
-
   for (var ci = 0; ci < rawContracts.rows.length; ci++) {
-    if (!rowHasAnyValue(rawContracts.rows[ci])) continue;
     var cid = cIdIdx >= 0 ? String(rawContracts.rows[ci][cIdIdx] || '').trim() : '';
-    if (!cid) {
-      cid = formatSeqId('CON', nextConNum++);
-    }
-    contractRowIndexToId[ci] = cid;
-
     var cSubId = cSubIdIdx >= 0 ? String(rawContracts.rows[ci][cSubIdIdx] || '').trim() : '';
     var cSubCode = cSubCodeIdx >= 0 ? String(rawContracts.rows[ci][cSubCodeIdx] || '').trim().toUpperCase() : '';
-    var cSubName = cSubNameIdx >= 0 ? String(rawContracts.rows[ci][cSubNameIdx] || '').trim().toLowerCase() : '';
     if (!cSubId && cSubCode && subProjectCodeToId[cSubCode]) {
       cSubId = subProjectCodeToId[cSubCode];
-    }
-    if (!cSubId && cSubName && subProjectNameToId[cSubName]) {
-      cSubId = subProjectNameToId[cSubName];
     }
     var cPid = cProjIdIdx >= 0 ? String(rawContracts.rows[ci][cProjIdIdx] || '').trim() : '';
     var cMCode = cMainCodeIdx >= 0 ? String(rawContracts.rows[ci][cMainCodeIdx] || '').trim().toUpperCase() : '';
@@ -693,11 +598,7 @@ function migrateAllSheetsToV3(ss) {
     }
   }
 
-  var rawPayments = readRawSheet('ContractPayments');
-  var payIdIdx = findColIdx(rawPayments.headers, ['PaymentID']);
-  var nextPayNum = extractMaxPrefixNumber(rawPayments.rows, payIdIdx, 'PAY') + 1;
-
-  // Pass 2: Migrate each of the 8 worksheets safely & delete all empty blank columns
+  // Pass 2: Migrate each of the 8 worksheets safely
   var summary = [];
 
   for (var sIdx = 0; sIdx < REQUIRED_SHEETS.length; sIdx++) {
@@ -708,40 +609,32 @@ function migrateAllSheetsToV3(ss) {
 
     if (!sheet) {
       sheet = ss.insertSheet(sheetName);
-      ensureSheetColumnCapacity(sheet, targetBaseHeaders.length);
       sheet.getRange(1, 1, 1, targetBaseHeaders.length).setValues([targetBaseHeaders]);
       sheet.getRange(1, 1, 1, targetBaseHeaders.length).setFontWeight('bold');
       sheet.setFrozenRows(1);
-      var createdTrimmed = trimTrailingBlankColumns(sheet, targetBaseHeaders.length);
       summary.push({
         sheetName: sheetName,
         rowsPreserved: 0,
         removedColumns: [],
         addedColumns: targetBaseHeaders.slice(),
         preservedCustomColumns: [],
-        deletedBlankColumns: createdTrimmed,
-        backfilledIdsCount: 0,
         status: 'CREATED',
       });
       continue;
     }
 
     var lastRow = sheet.getLastRow();
-    var lastCol = sheet.getLastColumn();
-    if (lastRow === 0 || lastCol === 0) {
-      ensureSheetColumnCapacity(sheet, targetBaseHeaders.length);
+    var lastCol = Math.max(sheet.getLastColumn(), 1);
+    if (lastRow === 0) {
       sheet.getRange(1, 1, 1, targetBaseHeaders.length).setValues([targetBaseHeaders]);
       sheet.getRange(1, 1, 1, targetBaseHeaders.length).setFontWeight('bold');
       sheet.setFrozenRows(1);
-      var emptyTrimmed = trimTrailingBlankColumns(sheet, targetBaseHeaders.length);
       summary.push({
         sheetName: sheetName,
         rowsPreserved: 0,
         removedColumns: [],
         addedColumns: targetBaseHeaders.slice(),
         preservedCustomColumns: [],
-        deletedBlankColumns: emptyTrimmed,
-        backfilledIdsCount: 0,
         status: 'CREATED',
       });
       continue;
@@ -751,7 +644,14 @@ function migrateAllSheetsToV3(ss) {
     var rawHeaders = rawMatrix[0].map(function (h) {
       return String(h || '').trim();
     });
+    // Trim trailing empty header columns
+    var effectiveColCount = rawHeaders.length;
+    while (effectiveColCount > 0 && rawHeaders[effectiveColCount - 1] === '') {
+      effectiveColCount--;
+    }
+    rawHeaders = rawHeaders.slice(0, effectiveColCount);
 
+    // Map old headers -> column indices
     var oldHeaderIdx = {};
     var targetNormSet = {};
     for (var th = 0; th < targetBaseHeaders.length; th++) {
@@ -761,37 +661,11 @@ function migrateAllSheetsToV3(ss) {
     var removedColumns = [];
     var preservedCustomColumns = [];
     var customSourceIndices = [];
-    var interiorBlankColsDropped = 0;
-    var recoveredUnnamedCount = 0;
 
     for (var oc = 0; oc < rawHeaders.length; oc++) {
       var origLabel = rawHeaders[oc];
       var nk = normHeaderKey(origLabel);
-      if (!nk) {
-        // Check if this blank-header column actually holds any data in rows 2+
-        var colHasData = false;
-        for (var dr = 1; dr < rawMatrix.length; dr++) {
-          var cellV = rawMatrix[dr][oc];
-          if (
-            cellV !== '' &&
-            cellV !== null &&
-            cellV !== undefined &&
-            !(typeof cellV === 'string' && cellV.trim() === '')
-          ) {
-            colHasData = true;
-            break;
-          }
-        }
-        if (colHasData) {
-          recoveredUnnamedCount++;
-          preservedCustomColumns.push('RecoveredCol_' + recoveredUnnamedCount);
-          customSourceIndices.push(oc);
-        } else {
-          interiorBlankColsDropped++;
-        }
-        continue;
-      }
-
+      if (!nk) continue;
       var canonicalName = HEADER_ALIASES[nk] || origLabel;
       var canonicalNorm = normHeaderKey(canonicalName);
 
@@ -805,6 +679,7 @@ function migrateAllSheetsToV3(ss) {
       if (retiredList.indexOf(nk) !== -1) {
         removedColumns.push(origLabel);
       } else if (!targetNormSet[canonicalNorm]) {
+        // Preserve unknown custom columns intact at the right edge
         preservedCustomColumns.push(origLabel);
         customSourceIndices.push(oc);
       }
@@ -819,38 +694,10 @@ function migrateAllSheetsToV3(ss) {
       }
     }
 
-    // Check if any populated row needs ID backfill even if headers look current
-    var needsRowBackfill = false;
-    var pkNorm = normHeaderKey(targetBaseHeaders[0]);
-    var livePkIdx = oldHeaderIdx[pkNorm];
-    if (
-      sheetName === 'Projects' ||
-      sheetName === 'SubProjects' ||
-      sheetName === 'ContractsTCP' ||
-      sheetName === 'ContractPayments'
-    ) {
-      var liveProjIdIdx = oldHeaderIdx['projectid'];
-      for (var br = 1; br < rawMatrix.length; br++) {
-        if (!rowHasAnyValue(rawMatrix[br])) continue;
-        if (livePkIdx === undefined || String(rawMatrix[br][livePkIdx] || '').trim() === '') {
-          needsRowBackfill = true;
-          break;
-        }
-        if (
-          liveProjIdIdx !== undefined &&
-          String(rawMatrix[br][liveProjIdIdx] || '').trim() === ''
-        ) {
-          needsRowBackfill = true;
-          break;
-        }
-      }
-    }
-
+    // Check if sheet is already strictly identical to V3 headers
     var alreadyExact =
       removedColumns.length === 0 &&
       addedColumns.length === 0 &&
-      interiorBlankColsDropped === 0 &&
-      !needsRowBackfill &&
       rawHeaders.length === finalHeaders.length;
     if (alreadyExact) {
       for (var eq = 0; eq < finalHeaders.length; eq++) {
@@ -865,17 +712,13 @@ function migrateAllSheetsToV3(ss) {
       sheet.getRange(1, 1, 1, finalHeaders.length).setValues([finalHeaders]);
       sheet.getRange(1, 1, 1, finalHeaders.length).setFontWeight('bold');
       sheet.setFrozenRows(1);
-      // ALWAYS trim unused trailing blank columns even on ALREADY_CURRENT sheets
-      var trimmedCurrent = trimTrailingBlankColumns(sheet, finalHeaders.length);
       summary.push({
         sheetName: sheetName,
         rowsPreserved: Math.max(0, lastRow - 1),
         removedColumns: [],
         addedColumns: [],
         preservedCustomColumns: preservedCustomColumns,
-        deletedBlankColumns: trimmedCurrent,
-        backfilledIdsCount: 0,
-        status: trimmedCurrent > 0 ? 'MIGRATED' : 'ALREADY_CURRENT',
+        status: 'ALREADY_CURRENT',
       });
       continue;
     }
@@ -883,13 +726,19 @@ function migrateAllSheetsToV3(ss) {
     // Remap every populated data row by header name (preserving native cell types)
     var remappedMatrix = [finalHeaders];
     var dataRowsCount = 0;
-    var backfilledIdsCount = 0;
 
     for (var r = 1; r < rawMatrix.length; r++) {
       var srcRow = rawMatrix[r];
-      if (!rowHasAnyValue(srcRow)) continue;
+      // Skip completely blank trailing rows
+      var hasAnyValue = false;
+      for (var chk = 0; chk < srcRow.length; chk++) {
+        if (srcRow[chk] !== '' && srcRow[chk] !== null && srcRow[chk] !== undefined) {
+          hasAnyValue = true;
+          break;
+        }
+      }
+      if (!hasAnyValue) continue;
       dataRowsCount++;
-      var dataIdx = r - 1;
 
       var newRow = [];
       for (var col = 0; col < targetBaseHeaders.length; col++) {
@@ -898,127 +747,57 @@ function migrateAllSheetsToV3(ss) {
         var srcIdx = oldHeaderIdx[colNorm];
         var val = srcIdx !== undefined ? srcRow[srcIdx] : '';
 
-        var isEmptyVal =
-          val === '' ||
-          val === null ||
-          val === undefined ||
-          (typeof val === 'string' && val.trim() === '');
-
-        // Backfill missing primary keys & foreign IDs so zero populated rows are ever orphaned
-        if (isEmptyVal && colNorm === 'projectid') {
-          if (sheetName === 'Projects' && projectRowIndexToId[dataIdx]) {
-            val = projectRowIndexToId[dataIdx];
-            backfilledIdsCount++;
-          } else if (sheetName === 'SubProjects') {
+        // Lineage backfill if an ID was missing on legacy rows
+        if ((val === '' || val === null || val === undefined) && colNorm === 'projectid') {
+          if (sheetName === 'SubProjects') {
             var oldMCodeIdx = oldHeaderIdx['mainprojectcode'];
-            var oldMCode =
-              oldMCodeIdx !== undefined
-                ? String(srcRow[oldMCodeIdx] || '').trim().toUpperCase()
-                : '';
+            var oldMCode = oldMCodeIdx !== undefined ? String(srcRow[oldMCodeIdx] || '').trim().toUpperCase() : '';
             if (oldMCode && projectCodeToId[oldMCode]) {
               val = projectCodeToId[oldMCode];
-              backfilledIdsCount++;
             }
           } else if (sheetName === 'ContractsTCP') {
             var cSpIdx = oldHeaderIdx['subprojectid'];
-            var cSpId =
-              cSpIdx !== undefined
-                ? String(srcRow[cSpIdx] || '').trim().toUpperCase()
-                : '';
+            var cSpId = cSpIdx !== undefined ? String(srcRow[cSpIdx] || '').trim().toUpperCase() : '';
             var cOldMCodeIdx = oldHeaderIdx['mainprojectcode'];
-            var cOldMCode =
-              cOldMCodeIdx !== undefined
-                ? String(srcRow[cOldMCodeIdx] || '').trim().toUpperCase()
-                : '';
+            var cOldMCode = cOldMCodeIdx !== undefined ? String(srcRow[cOldMCodeIdx] || '').trim().toUpperCase() : '';
             if (cSpId && subProjectIdToProjectId[cSpId]) {
               val = subProjectIdToProjectId[cSpId];
-              backfilledIdsCount++;
             } else if (cOldMCode && projectCodeToId[cOldMCode]) {
               val = projectCodeToId[cOldMCode];
-              backfilledIdsCount++;
             }
           } else if (sheetName === 'ContractPayments') {
             var pConIdx = oldHeaderIdx['contractid'];
-            var pConId =
-              pConIdx !== undefined
-                ? String(srcRow[pConIdx] || '').trim().toUpperCase()
-                : '';
+            var pConId = pConIdx !== undefined ? String(srcRow[pConIdx] || '').trim().toUpperCase() : '';
             var pSpIdx = oldHeaderIdx['subprojectid'];
-            var pSpId =
-              pSpIdx !== undefined
-                ? String(srcRow[pSpIdx] || '').trim().toUpperCase()
-                : '';
+            var pSpId = pSpIdx !== undefined ? String(srcRow[pSpIdx] || '').trim().toUpperCase() : '';
             var pOldMCodeIdx = oldHeaderIdx['mainprojectcode'];
-            var pOldMCode =
-              pOldMCodeIdx !== undefined
-                ? String(srcRow[pOldMCodeIdx] || '').trim().toUpperCase()
-                : '';
+            var pOldMCode = pOldMCodeIdx !== undefined ? String(srcRow[pOldMCodeIdx] || '').trim().toUpperCase() : '';
             if (pConId && contractIdToProjectId[pConId]) {
               val = contractIdToProjectId[pConId];
-              backfilledIdsCount++;
             } else if (pSpId && subProjectIdToProjectId[pSpId]) {
               val = subProjectIdToProjectId[pSpId];
-              backfilledIdsCount++;
             } else if (pOldMCode && projectCodeToId[pOldMCode]) {
               val = projectCodeToId[pOldMCode];
-              backfilledIdsCount++;
             }
           }
         }
 
-        if (isEmptyVal && colNorm === 'subprojectid') {
-          if (sheetName === 'SubProjects' && subProjectRowIndexToId[dataIdx]) {
-            val = subProjectRowIndexToId[dataIdx];
-            backfilledIdsCount++;
-          } else {
-            var oldSpCodeIdx = oldHeaderIdx['subprojectcode'];
-            var oldSpCode =
-              oldSpCodeIdx !== undefined
-                ? String(srcRow[oldSpCodeIdx] || '').trim().toUpperCase()
-                : '';
-            var oldSpNameIdx = oldHeaderIdx['subprojectname'];
-            var oldSpName =
-              oldSpNameIdx !== undefined
-                ? String(srcRow[oldSpNameIdx] || '').trim().toLowerCase()
-                : '';
-            if (oldSpCode && subProjectCodeToId[oldSpCode]) {
-              val = subProjectCodeToId[oldSpCode];
-              backfilledIdsCount++;
-            } else if (oldSpName && subProjectNameToId[oldSpName]) {
-              val = subProjectNameToId[oldSpName];
-              backfilledIdsCount++;
-            } else if (sheetName === 'ContractPayments') {
-              var payConIdx = oldHeaderIdx['contractid'];
-              var payConId =
-                payConIdx !== undefined
-                  ? String(srcRow[payConIdx] || '').trim().toUpperCase()
-                  : '';
-              if (payConId && contractIdToSubProjectId[payConId]) {
-                val = contractIdToSubProjectId[payConId];
-                backfilledIdsCount++;
-              }
+        if ((val === '' || val === null || val === undefined) && colNorm === 'subprojectid') {
+          var oldSpCodeIdx = oldHeaderIdx['subprojectcode'];
+          var oldSpCode = oldSpCodeIdx !== undefined ? String(srcRow[oldSpCodeIdx] || '').trim().toUpperCase() : '';
+          if (oldSpCode && subProjectCodeToId[oldSpCode]) {
+            val = subProjectCodeToId[oldSpCode];
+          } else if (sheetName === 'ContractPayments') {
+            var payConIdx = oldHeaderIdx['contractid'];
+            var payConId = payConIdx !== undefined ? String(srcRow[payConIdx] || '').trim().toUpperCase() : '';
+            if (payConId && contractIdToSubProjectId[payConId]) {
+              val = contractIdToSubProjectId[payConId];
             }
           }
         }
 
-        if (isEmptyVal && colNorm === 'contractid' && sheetName === 'ContractsTCP') {
-          if (contractRowIndexToId[dataIdx]) {
-            val = contractRowIndexToId[dataIdx];
-            backfilledIdsCount++;
-          }
-        }
-
-        if (isEmptyVal && colNorm === 'paymentid' && sheetName === 'ContractPayments') {
-          val = formatSeqId('PAY', nextPayNum++);
-          backfilledIdsCount++;
-        }
-
-        // Projects fallback: if ProjectName was empty, preserve SiteName + UnitIdentifier gracefully
-        if (
-          sheetName === 'Projects' &&
-          colNorm === 'projectname' &&
-          isEmptyVal
-        ) {
+        // Projects fallback: if ProjectName was empty, preserve UnitIdentifier/SiteName gracefully
+        if (sheetName === 'Projects' && colNorm === 'projectname' && (val === '' || val === null || val === undefined)) {
           var uIdx = oldHeaderIdx['unitidentifier'];
           var sIdxCol = oldHeaderIdx['sitename'];
           var fallbackName =
@@ -1041,8 +820,7 @@ function migrateAllSheetsToV3(ss) {
       remappedMatrix.push(newRow);
     }
 
-    // Rewrite sheet cleanly in one batch, guaranteeing sufficient column capacity first
-    ensureSheetColumnCapacity(sheet, finalHeaders.length);
+    // Rewrite sheet cleanly in one batch
     sheet.clearContents();
     sheet
       .getRange(1, 1, remappedMatrix.length, finalHeaders.length)
@@ -1050,8 +828,11 @@ function migrateAllSheetsToV3(ss) {
     sheet.getRange(1, 1, 1, finalHeaders.length).setFontWeight('bold');
     sheet.setFrozenRows(1);
 
-    // Delete ALL unused trailing blank columns
-    var trailingTrimmed = trimTrailingBlankColumns(sheet, finalHeaders.length);
+    // Trim unused trailing columns if the table became narrower
+    var maxCols = sheet.getMaxColumns();
+    if (maxCols > finalHeaders.length) {
+      sheet.deleteColumns(finalHeaders.length + 1, maxCols - finalHeaders.length);
+    }
 
     summary.push({
       sheetName: sheetName,
@@ -1059,8 +840,6 @@ function migrateAllSheetsToV3(ss) {
       removedColumns: removedColumns,
       addedColumns: addedColumns,
       preservedCustomColumns: preservedCustomColumns,
-      deletedBlankColumns: interiorBlankColsDropped + trailingTrimmed,
-      backfilledIdsCount: backfilledIdsCount,
       status: 'MIGRATED',
     });
   }
@@ -1166,7 +945,6 @@ function doPost(e) {
           sheet.getLastRow() <= 1
         ) {
           var liveWidth = getLiveSheetHeaders(sheet, tabName).length;
-          ensureSheetColumnCapacity(sheet, liveWidth);
           var normalizedSeed = seedData[tabName].map(function (row) {
             return buildAlignedRowForSheet(sheet, tabName, null, row, null).row;
           });
@@ -1226,7 +1004,6 @@ function doPost(e) {
         );
       }
       var nextRow = sheetToAppend.getLastRow() + 1;
-      ensureSheetColumnCapacity(sheetToAppend, alignedAppend.width);
       sheetToAppend
         .getRange(nextRow, 1, 1, alignedAppend.width)
         .setValues([alignedAppend.row]);
@@ -1311,7 +1088,6 @@ function doPost(e) {
         var item = preparedOps[wIdx];
         if (item.rows.length > 0) {
           var startRow = item.sheet.getLastRow() + 1;
-          ensureSheetColumnCapacity(item.sheet, item.width);
           item.sheet
             .getRange(startRow, 1, item.rows.length, item.width)
             .setValues(item.rows);
@@ -1362,7 +1138,6 @@ function doPost(e) {
         );
       }
       var liveWidth = getLiveSheetHeaders(updSheet, updSheetName).length;
-      ensureSheetColumnCapacity(updSheet, liveWidth);
       var existingRowValues = updSheet
         .getRange(targetRow, 1, 1, liveWidth)
         .getValues()[0];
@@ -1373,7 +1148,6 @@ function doPost(e) {
         payload.values || null,
         existingRowValues
       );
-      ensureSheetColumnCapacity(updSheet, alignedUpdate.width);
       updSheet
         .getRange(targetRow, 1, 1, alignedUpdate.width)
         .setValues([alignedUpdate.row]);
