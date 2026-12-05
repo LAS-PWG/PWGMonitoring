@@ -1,6 +1,6 @@
 /**
  * SiteTrack Pro — Google Apps Script Web App Database Bridge (Code.gs)
- * API Version: 3.1.0 (Clean ID-Referenced Schema + Safe Data-Preserving Migration & Blank Column Cleanup)
+ * API Version: 3.2.0 (Clean ID-Referenced Schema + Check No + Safe Data-Preserving Migration & Blank Column Cleanup)
  *
  * Target Spreadsheet ID (preserved): 1HNmAdZe7POIzIm9mCUPxQJL7p9BoBZEO1hXq6PZNs5M
  *
@@ -11,7 +11,7 @@
  *   4. SubProjects       (A:H — 8 cols)  PK: SubProjectID (Col A) -> ProjectID
  *   5. Contractors       (A:G — 7 cols)  PK: ContractorCode (Col A)
  *   6. ContractsTCP      (A:U — 21 cols) PK: ContractID (Col A) -> ProjectID, SubProjectID
- *   7. ContractPayments  (A:V — 22 cols) PK: PaymentID (Col A) -> ContractID, ProjectID, SubProjectID
+ *   7. ContractPayments  (A:W — 23 cols) PK: PaymentID (Col A) -> ContractID, ProjectID, SubProjectID
  *   8. UserAccounts      (A:K — 11 cols) PK: UserID (Col A)
  *
  * Zero-Data-Loss Guarantees:
@@ -46,7 +46,7 @@
  *   4. Copy the Web App URL (https://script.google.com/macros/s/.../exec) into SiteTrack Pro.
  */
 
-var API_VERSION = '3.1.0';
+var API_VERSION = '3.2.0';
 var DEFAULT_SPREADSHEET_ID = '1HNmAdZe7POIzIm9mCUPxQJL7p9BoBZEO1hXq6PZNs5M';
 
 var REQUIRED_SHEETS = [
@@ -134,6 +134,7 @@ var SHEET_HEADERS = {
     'RetentionDeducted',
     'RFPRemarks',
     'CVNumber',
+    'CheckNumber',
     'CVDate',
     'ChequeAmount',
     'WithheldAmount',
@@ -183,6 +184,10 @@ var HEADER_ALIASES = {
   typename: 'TypeName',
   contractorcode: 'ContractorCode',
   contractorname: 'ContractorName',
+  checknumber: 'CheckNumber',
+  checkno: 'CheckNumber',
+  chequeno: 'CheckNumber',
+  chequenumber: 'CheckNumber',
 };
 
 function normHeaderKey(raw) {
@@ -412,6 +417,33 @@ function buildIncomingRecordMap(sheetName, recordObj, valuesArr) {
 function buildAlignedRowForSheet(sheet, sheetName, recordObj, valuesArr, existingRowValues) {
   var liveHeaders = getLiveSheetHeaders(sheet, sheetName);
   var incomingMap = buildIncomingRecordMap(sheetName, recordObj, valuesArr);
+
+  // Safely auto-append newly introduced canonical columns (e.g. CheckNumber)
+  // when a non-empty value is being written to an existing sheet that hasn't run migrateSchema yet.
+  var canonicalHeaders = SHEET_HEADERS[sheetName] || [];
+  var liveCanonicalSet = {};
+  for (var li = 0; li < liveHeaders.length; li++) {
+    var lnk = normHeaderKey(liveHeaders[li]);
+    var lCanon = HEADER_ALIASES[lnk] ? normHeaderKey(HEADER_ALIASES[lnk]) : lnk;
+    liveCanonicalSet[lnk] = true;
+    liveCanonicalSet[lCanon] = true;
+  }
+  for (var ci = 0; ci < canonicalHeaders.length; ci++) {
+    var canonCol = canonicalHeaders[ci];
+    var cnk = normHeaderKey(canonCol);
+    if (
+      !liveCanonicalSet[cnk] &&
+      Object.prototype.hasOwnProperty.call(incomingMap, cnk) &&
+      String(incomingMap[cnk] !== undefined && incomingMap[cnk] !== null ? incomingMap[cnk] : '').trim() !== ''
+    ) {
+      var newColIdx = liveHeaders.length + 1;
+      ensureSheetColumnCapacity(sheet, newColIdx);
+      sheet.getRange(1, newColIdx).setValue(canonCol).setFontWeight('bold');
+      liveHeaders.push(canonCol);
+      liveCanonicalSet[cnk] = true;
+    }
+  }
+
   var out = [];
 
   for (var i = 0; i < liveHeaders.length; i++) {
